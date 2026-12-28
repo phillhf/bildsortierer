@@ -1,0 +1,453 @@
+"""Fenster des Bildsortierers."""
+import ctypes
+import json
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, font, messagebox, ttk
+
+from PIL import ImageTk
+
+from . import __version__, kern
+
+EINSTELLUNGEN = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Bildsortierer" / "einstellungen.json"
+
+GRUND, KARTE, RAND = "#f3f5f8", "#ffffff", "#d5dbe3"
+TEXT, LEISE = "#1d2733", "#5c6978"
+AKZENT, AKZENT_DUNKEL = "#1f6feb", "#1858c0"
+GRUEN, ROT = "#1a7f45", "#b3261e"
+
+
+class Fenster(tk.Tk):
+    def __init__(self):
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except OSError:
+                pass
+        super().__init__()
+        self.title(f"Bildsortierer {__version__}")
+        self.faktor = self.winfo_fpixels("1i") / 96
+        self.geometry(f"{self.px(1120)}x{self.px(720)}")
+        self.minsize(self.px(860), self.px(560))
+        self.configure(bg=GRUND)
+        symbol = Path(getattr(sys, "_MEIPASS", Path(__file__).parent.parent / "installer")) / "app.ico"
+        if symbol.exists() and sys.platform == "win32":
+            self.iconbitmap(default=str(symbol))
+
+        gespeichert = self.lade_einstellungen()
+        self.ordner = tk.StringVar(value=gespeichert.get("ordner", ""))
+        self.original = tk.StringVar(value=gespeichert.get("original", kern.STANDARD_ORIGINAL))
+        self.vorschau = tk.StringVar(value=gespeichert.get("vorschau", kern.STANDARD_VORSCHAU))
+        self.meldung = tk.StringVar(value="Wähle den Ordner mit deinen Bildern und klicke auf „Bilder prüfen“.")
+
+        self.ergebnis = None
+        self.plan = []
+        self.zeilen = {}    # Zeile der Liste -> (Bild, Original dazu oder None)
+        self.zeile_von = {}  # Pfad -> Zeile
+        self.warteschlange = queue.Queue()
+        self.abbruch = threading.Event()
+        self.arbeitet = False
+        self.neu_zeichnen = None
+        self.fotos = []     # Tk hält selbst keine Referenz auf Bilder
+
+        self.stile()
+        self.aufbau()
+        for variable in (self.ordner, self.original, self.vorschau):
+            variable.trace_add("write", lambda *_: self.eingabe_geaendert())
+        self.knoepfe()
+        self.protocol("WM_DELETE_WINDOW", self.schliessen)
+
+    def px(self, wert):
+        return round(wert * self.faktor)
+
+    # ---- Aufbau
+
+    def stile(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        normal = font.nametofont("TkDefaultFont")
+        normal.configure(family="Segoe UI", size=10)
+        font.nametofont("TkTextFont").configure(family="Segoe UI", size=10)
+        fett = ("Segoe UI Semibold", 10)
+        s.configure(".", background=GRUND, foreground=TEXT, font="TkDefaultFont", bordercolor=RAND,
+                    lightcolor=KARTE, darkcolor=KARTE, focuscolor=AKZENT)
+        s.configure("Karte.TFrame", background=KARTE)
+        s.configure("Karte.TLabel", background=KARTE)
+        s.configure("Leise.TLabel", background=KARTE, foreground=LEISE)
+        s.configure("Titel.TLabel", font=("Segoe UI Semibold", 18))
+        s.configure("Unter.TLabel", foreground=LEISE)
+        s.configure("Kopf.TLabel", background=KARTE, font=fett)
+        s.configure("TEntry", fieldbackground=KARTE, padding=self.px(6))
+        s.map("TEntry", bordercolor=[("focus", AKZENT)])
+        s.configure("TButton", background=KARTE, padding=(self.px(14), self.px(6)), relief="raised")
+        s.map("TButton", background=[("disabled", GRUND), ("active", "#e8edf4")],
+              foreground=[("disabled", "#8a94a1")])
+        s.configure("Akzent.TButton", background=AKZENT, foreground="white", bordercolor=AKZENT,
+                    lightcolor=AKZENT, darkcolor=AKZENT, font=fett)
+        s.map("Akzent.TButton", background=[("disabled", "#dfe4eb"), ("active", AKZENT_DUNKEL)],
+              foreground=[("disabled", "#6f7a88")], bordercolor=[("disabled", RAND)],
+              lightcolor=[("disabled", "#dfe4eb")], darkcolor=[("disabled", "#dfe4eb")])
+        s.configure("Treeview", background=KARTE, fieldbackground=KARTE, borderwidth=0,
+                    rowheight=normal.metrics("linespace") + self.px(8))
+        s.map("Treeview", background=[("selected", "#d9e7ff")], foreground=[("selected", TEXT)])
+        s.configure("Treeview.Heading", background=GRUND, foreground=LEISE, relief="flat", padding=self.px(6))
+        s.configure("Horizontal.TProgressbar", background=AKZENT, troughcolor="#dfe4eb", bordercolor=GRUND,
+                    lightcolor=AKZENT, darkcolor=AKZENT, thickness=self.px(6))
+
+    def karte(self, eltern):
+        rahmen = tk.Frame(eltern, bg=RAND)
+        innen = ttk.Frame(rahmen, style="Karte.TFrame", padding=self.px(14))
+        innen.pack(fill="both", expand=True, padx=1, pady=1)
+        return rahmen, innen
+
+    def aufbau(self):
+        p = self.px
+        aussen = ttk.Frame(self, padding=(p(20), p(14)))
+        aussen.pack(fill="both", expand=True)
+
+        ttk.Label(aussen, text="Bildsortierer", style="Titel.TLabel").pack(anchor="w")
+        ttk.Label(aussen, text="Findet zu jedem Vorschaubild das Original und setzt ein Präfix davor.",
+                  style="Unter.TLabel").pack(anchor="w", pady=(0, p(12)))
+
+        rahmen, k = self.karte(aussen)
+        rahmen.pack(fill="x")
+        k.columnconfigure(1, weight=1)
+        ttk.Label(k, text="Bilderordner", style="Karte.TLabel").grid(row=0, column=0, sticky="w", padx=(0, p(12)))
+        self.ordner_feld = ttk.Entry(k, textvariable=self.ordner)
+        self.ordner_feld.grid(row=0, column=1, sticky="ew")
+        self.waehlen_knopf = ttk.Button(k, text="Ordner wählen …", command=self.waehlen)
+        self.waehlen_knopf.grid(row=0, column=2, sticky="ew", padx=(p(10), 0))
+        ttk.Label(k, text="Präfixe", style="Karte.TLabel").grid(row=1, column=0, sticky="w", pady=(p(10), 0))
+        zeile = ttk.Frame(k, style="Karte.TFrame")
+        zeile.grid(row=1, column=1, sticky="w", pady=(p(10), 0))
+        self.praefix_felder = []
+        for beschriftung, variable in (("Original", self.original), ("Vorschau", self.vorschau)):
+            ttk.Label(zeile, text=beschriftung, style="Leise.TLabel").pack(side="left", padx=(0, p(6)))
+            feld = ttk.Entry(zeile, textvariable=variable, width=16)
+            feld.pack(side="left", padx=(0, p(18)))
+            self.praefix_felder.append(feld)
+        self.pruefen_knopf = ttk.Button(k, text="Bilder prüfen", style="Akzent.TButton", command=self.pruefen)
+        self.pruefen_knopf.grid(row=1, column=2, sticky="ew", padx=(p(10), 0), pady=(p(10), 0))
+
+        # Fußzeile zuerst packen, damit sie in kleinen Fenstern sichtbar bleibt
+        fuss = ttk.Frame(aussen)
+        fuss.pack(side="bottom", fill="x", pady=(p(12), 0))
+        self.umbenennen_knopf = ttk.Button(fuss, text="Umbenennen", style="Akzent.TButton", command=self.umbenennen)
+        self.umbenennen_knopf.pack(side="right")
+        self.zurueck_knopf = ttk.Button(fuss, text="Rückgängig machen", command=self.rueckgaengig)
+        self.zurueck_knopf.pack(side="right", padx=p(10))
+        self.meldung_feld = ttk.Label(fuss, textvariable=self.meldung)
+        self.meldung_feld.pack(side="left", fill="x", expand=True)
+        self.meldung_feld.bind("<Configure>", lambda e: self.meldung_feld.configure(wraplength=e.width))
+        self.balken = ttk.Progressbar(aussen, maximum=1.0)
+
+        mitte = self.mitte = ttk.Frame(aussen)
+        mitte.pack(fill="both", expand=True, pady=(p(12), 0))
+        mitte.columnconfigure(0, weight=1)
+        mitte.rowconfigure(0, weight=1)
+
+        rahmen, k = self.karte(mitte)
+        rahmen.grid(row=0, column=0, sticky="nsew")
+        k.configure(padding=0)
+        k.columnconfigure(0, weight=1)
+        k.rowconfigure(0, weight=1)
+        self.liste = ttk.Treeview(k, columns=("groesse", "neu", "status"), selectmode="browse")
+        for spalte, titel, breite in (("#0", "Datei", 270), ("groesse", "Größe", 90),
+                                      ("neu", "Neuer Name", 230), ("status", "Status", 130)):
+            self.liste.heading(spalte, text=titel, anchor="w")
+            self.liste.column(spalte, width=p(breite), minwidth=p(60), stretch=spalte != "groesse", anchor="w")
+        self.liste.tag_configure("original", font=("Segoe UI Semibold", 10))
+        self.liste.tag_configure("leise", foreground=LEISE)
+        self.liste.tag_configure("fertig", foreground=GRUEN)
+        self.liste.tag_configure("fehler", foreground=ROT)
+        self.liste.grid(row=0, column=0, sticky="nsew")
+        leiste = ttk.Scrollbar(k, command=self.liste.yview)
+        leiste.grid(row=0, column=1, sticky="ns")
+        self.liste.configure(yscrollcommand=leiste.set)
+        self.liste.bind("<<TreeviewSelect>>", lambda _: self.zeige_auswahl())
+
+        rahmen, k = self.karte(mitte)
+        rahmen.grid(row=0, column=1, sticky="nsew", padx=(p(12), 0))
+        rahmen.configure(width=p(290))
+        rahmen.pack_propagate(False)
+        k.columnconfigure(0, weight=1)
+        self.ansichten = []
+        for nr, titel in enumerate(("Original", "Vorschaubild")):
+            ttk.Label(k, text=titel, style="Kopf.TLabel").grid(row=nr * 3, column=0, sticky="w")
+            halter = tk.Frame(k, bg=GRUND, height=p(40))
+            halter.grid(row=nr * 3 + 1, column=0, sticky="nsew", pady=(p(4), p(2)))
+            k.rowconfigure(nr * 3 + 1, weight=1, uniform="bild")
+            halter.pack_propagate(False)
+            bild = tk.Label(halter, bg=GRUND, fg=LEISE)
+            bild.pack(fill="both", expand=True)
+            text = ttk.Label(k, style="Leise.TLabel", wraplength=p(255))
+            text.grid(row=nr * 3 + 2, column=0, sticky="w", pady=(0, p(8)))
+            self.ansichten.append((bild, text))
+        halter.bind("<Configure>", lambda _: self.groesse_geaendert())
+        self.zeige_auswahl()
+
+    # ---- Einstellungen und Zustand
+
+    def lade_einstellungen(self):
+        try:
+            daten = json.loads(EINSTELLUNGEN.read_text(encoding="utf-8"))
+            return {k: v for k, v in daten.items() if isinstance(v, str)}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def speichere_einstellungen(self):
+        try:
+            EINSTELLUNGEN.parent.mkdir(parents=True, exist_ok=True)
+            EINSTELLUNGEN.write_text(json.dumps({
+                "ordner": self.ordner.get(), "original": self.original.get(),
+                "vorschau": self.vorschau.get()}, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass  # Einstellungen sind nur Bequemlichkeit
+
+    def ordner_pfad(self):
+        text = self.ordner.get().strip().strip('"')
+        return Path(text) if text and Path(text).is_dir() else None
+
+    def knoepfe(self):
+        ordner = self.ordner_pfad()
+        self.pruefen_knopf.configure(text="Abbrechen" if self.arbeitet else "Bilder prüfen")
+        self.pruefen_knopf.state(["!disabled" if ordner or self.arbeitet else "disabled"])
+        if self.arbeitet:
+            self.balken.pack(side="bottom", fill="x", pady=(self.px(10), 0), before=self.mitte)
+        else:
+            self.balken.pack_forget()
+        frei = "disabled" if self.arbeitet else "!disabled"
+        for feld in (self.ordner_feld, self.waehlen_knopf, *self.praefix_felder):
+            feld.state([frei])
+        protokoll = ordner and (ordner / kern.PROTOKOLL).exists()
+        self.zurueck_knopf.state(["!disabled" if protokoll and not self.arbeitet else "disabled"])
+        anzahl = len(self.plan)
+        self.umbenennen_knopf.configure(text="1 Datei umbenennen" if anzahl == 1 else
+                                        f"{anzahl} Dateien umbenennen" if anzahl else "Umbenennen")
+        self.umbenennen_knopf.state(["!disabled" if anzahl and not self.arbeitet else "disabled"])
+
+    def eingabe_geaendert(self):
+        # Eine Liste zu anderen Eingaben wäre irreführend
+        if self.ergebnis:
+            self.leeren()
+            self.meldung.set("Eingaben geändert. Klicke noch einmal auf „Bilder prüfen“.")
+        self.knoepfe()
+
+    def leeren(self):
+        self.ergebnis, self.plan = None, []
+        self.zeilen.clear()
+        self.zeile_von.clear()
+        self.liste.delete(*self.liste.get_children())
+        self.balken["value"] = 0
+        self.zeige_auswahl()
+
+    def schliessen(self):
+        self.abbruch.set()
+        self.speichere_einstellungen()
+        self.destroy()
+
+    # ---- Prüfen
+
+    def waehlen(self):
+        auswahl = filedialog.askdirectory(parent=self, title="Ordner mit den Bildern",
+                                          initialdir=self.ordner_pfad() or None)
+        if auswahl:
+            self.ordner.set(str(Path(auswahl)))
+
+    def pruefen(self):
+        if self.arbeitet:
+            self.abbruch.set()
+            self.meldung.set("Wird abgebrochen …")
+            return
+        fehler = kern.pruefe_praefixe(self.original.get(), self.vorschau.get())
+        if fehler:
+            messagebox.showwarning("Bildsortierer", fehler, parent=self)
+            return
+        self.leeren()
+        self.speichere_einstellungen()
+        self.abbruch = threading.Event()
+        self.arbeitet = True
+        self.knoepfe()
+        self.meldung.set("Suche Bilder …")
+        threading.Thread(target=self.arbeit, daemon=True, args=(
+            self.ordner_pfad(), (self.original.get(), self.vorschau.get()), self.abbruch, self.warteschlange)).start()
+        self.after(50, self.abholen)
+
+    @staticmethod
+    def arbeit(ordner, praefixe, abbruch, warteschlange):
+        """Läuft im Hintergrund und fasst deshalb kein Tk an."""
+        try:
+            ergebnis = kern.analysiere(ordner, praefixe, lambda *stand: warteschlange.put(("stand", stand)),
+                                       abbruch.is_set)
+            warteschlange.put(("fertig", ergebnis))
+        except kern.Abgebrochen:
+            warteschlange.put(("abgebrochen", None))
+        except Exception as e:
+            warteschlange.put(("fehler", str(e)))
+
+    def abholen(self):
+        stand = None
+        while True:
+            try:
+                art, inhalt = self.warteschlange.get_nowait()
+            except queue.Empty:
+                break
+            if art == "stand":
+                stand = inhalt
+                continue
+            self.arbeitet = False
+            self.balken["value"] = 0
+            if art == "fertig":
+                self.zeige_ergebnis(inhalt)
+            elif art == "abgebrochen":
+                self.meldung.set("Abgebrochen. Es wurde nichts geändert.")
+            else:
+                self.meldung.set(f"Prüfen nicht möglich: {inhalt}")
+            self.knoepfe()
+            return
+        if stand and not self.abbruch.is_set():
+            text, fertig, gesamt = stand
+            self.meldung.set(f"{text}: {fertig} von {gesamt}")
+            self.balken["value"] = fertig / max(gesamt, 1)
+        self.after(50, self.abholen)
+
+    def zeige_ergebnis(self, ergebnis):
+        self.ergebnis = ergebnis
+        self.plan = kern.erstelle_plan(ergebnis, self.original.get(), self.vorschau.get())
+        ziele = dict(self.plan)
+
+        def zeile(eltern, bild, original, tag=""):
+            ziel = ziele.get(bild.pfad)
+            nummer = self.liste.insert(
+                eltern, "end", text=str(bild.pfad.relative_to(ergebnis.ordner)), open=True, tags=(tag,),
+                values=(f"{bild.breite} × {bild.hoehe}", ziel.name if ziel else "",
+                        "wird umbenannt" if ziel else "hat schon ein Präfix" if original else "bleibt unverändert"))
+            self.zeilen[nummer] = (bild, original)
+            self.zeile_von[bild.pfad] = nummer
+            return nummer
+
+        for original, vorschauen in ergebnis.gruppen:
+            oben = zeile("", original, original, "original")
+            for v in vorschauen:
+                zeile(oben, v, original)
+        if ergebnis.allein:
+            oben = self.liste.insert("", "end", text=f"Ohne Gegenstück ({len(ergebnis.allein)})", open=True,
+                                     tags=("original",))
+            for b in ergebnis.allein:
+                zeile(oben, b, None, "leise")
+        if ergebnis.unlesbar:
+            oben = self.liste.insert("", "end", text=f"Nicht lesbar ({len(ergebnis.unlesbar)})", open=True,
+                                     tags=("original",))
+            for pfad, grund in ergebnis.unlesbar:
+                self.liste.insert(oben, "end", text=str(pfad.relative_to(ergebnis.ordner)), tags=("fehler",),
+                                  values=("", "", grund))
+
+        vorschauen = sum(len(v) for _, v in ergebnis.gruppen)
+        if not (ergebnis.gruppen or ergebnis.allein or ergebnis.unlesbar):
+            self.meldung.set("In diesem Ordner sind keine Bilder.")
+        elif not ergebnis.gruppen:
+            self.meldung.set("Keine zusammengehörenden Bilder gefunden, es gibt nichts umzubenennen.")
+        else:
+            text = f"Originale: {len(ergebnis.gruppen)}, Vorschaubilder: {vorschauen}, " \
+                   f"ohne Gegenstück: {len(ergebnis.allein)}. "
+            self.meldung.set(text + ("Bitte kurz durchsehen, dann umbenennen." if self.plan
+                                     else "Alle haben schon ein Präfix."))
+        erste = self.liste.get_children()
+        if erste:
+            kinder = self.liste.get_children(erste[0])
+            self.liste.selection_set(kinder[0] if kinder else erste[0])
+
+    def groesse_geaendert(self):
+        if self.neu_zeichnen:
+            self.after_cancel(self.neu_zeichnen)
+        self.neu_zeichnen = self.after(120, self.zeige_auswahl)
+
+    def zeige_auswahl(self):
+        if self.neu_zeichnen:
+            self.after_cancel(self.neu_zeichnen)
+            self.neu_zeichnen = None
+        auswahl = self.liste.selection()
+        if auswahl and "fehler" in self.liste.item(auswahl[0], "tags"):  # in der Spalte ist dafür kaum Platz
+            self.meldung.set(f"{self.liste.item(auswahl[0], 'text')}: {self.liste.set(auswahl[0], 'status')}")
+        bild, original = self.zeilen.get(auswahl[0], (None, None)) if auswahl else (None, None)
+        if original and bild is original:  # beim Original die größte Vorschau danebenstellen
+            kinder = self.liste.get_children(auswahl[0])
+            bild = self.zeilen[kinder[0]][0] if kinder else None
+        self.fotos = []
+        for (feld, text), b, leer in zip(self.ansichten, (original, bild), ("kein Original gefunden", "")):
+            hinweis = "" if bild is None and original is None else leer
+            foto = None
+            if b:
+                try:
+                    klein, _ = kern.bild_laden(b.pfad, self.px(255))
+                    klein.thumbnail((self.px(255), max(feld.master.winfo_height(), self.px(40))))
+                    foto = ImageTk.PhotoImage(klein, master=self)
+                    self.fotos.append(foto)
+                except (OSError, ValueError):
+                    hinweis = "Bild lässt sich nicht anzeigen"
+            feld.configure(image=foto or "", text=hinweis)
+            text.configure(text=f"{b.pfad.name}\n{b.breite} × {b.hoehe}" if b else "")
+
+    # ---- Umbenennen und zurück
+
+    def umbenennen(self):
+        ordner = self.ergebnis.ordner
+        if not messagebox.askyesno(
+                "Umbenennen", f"{len(self.plan)} Dateien in\n{ordner}\numbenennen?\n\n"
+                "Mit „Rückgängig machen“ bekommst du die alten Namen zurück.", parent=self):
+            return
+        try:
+            meldungen = kern.umbenennen(ordner, self.plan)
+        except OSError as e:
+            messagebox.showerror("Bildsortierer", f"Nichts umbenannt, in den Ordner lässt sich nicht schreiben:\n{e}",
+                                 parent=self)
+            return
+        bilder = {bild.pfad: bild for bild, _ in self.zeilen.values()}
+        self.plan = []
+        fehlgeschlagen = 0
+        for alt, neu, fehler in meldungen:
+            nummer = self.zeile_von[alt]
+            if fehler:
+                fehlgeschlagen += 1
+                self.liste.set(nummer, "status", f"nicht umbenannt: {fehler}")
+                self.liste.item(nummer, tags=("fehler",))
+            else:
+                bilder[alt].pfad = neu
+                self.liste.item(nummer, text=str(neu.relative_to(ordner)), tags=("fertig",))
+                self.liste.set(nummer, "status", "umbenannt")
+        text = f"{len(meldungen) - fehlgeschlagen} Dateien umbenannt, sie liegen weiter in {ordner}."
+        if fehlgeschlagen:
+            text += f" {fehlgeschlagen} nicht umbenannt, der Grund steht rot in der Liste."
+        self.zeige_auswahl()
+        self.meldung.set(text)
+        self.knoepfe()
+
+    def rueckgaengig(self):
+        ordner = self.ordner_pfad()
+        if not messagebox.askyesno("Rückgängig machen", f"Allen umbenannten Bildern in\n{ordner}\n"
+                                   "ihren alten Namen zurückgeben?", parent=self):
+            return
+        try:
+            meldungen = kern.rueckgaengig(ordner)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Bildsortierer", f"Rückgängig machen nicht möglich:\n{e}", parent=self)
+            self.knoepfe()
+            return
+        self.leeren()
+        fehler = [(quelle, grund) for quelle, _, grund in meldungen if grund]
+        for quelle, grund in fehler:
+            self.liste.insert("", "end", text=str(quelle.relative_to(ordner)), tags=("fehler",),
+                              values=("", "", f"nicht zurückbenannt: {grund}"))
+        text = f"{len(meldungen) - len(fehler)} Dateien haben wieder ihren alten Namen."
+        if fehler:
+            text += f" {len(fehler)} nicht, der Grund steht in der Liste."
+        self.meldung.set(text)
+        self.knoepfe()
+
+
+def main():
+    Fenster().mainloop()

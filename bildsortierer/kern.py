@@ -1,0 +1,283 @@
+"""Erkennt Vorschaubilder und Originale am Bildinhalt und benennt sie um (ohne Oberfläche)."""
+import csv
+import os
+import re
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageOps
+
+ENDUNGEN = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".avif"}
+PROTOKOLL = "umbenennung_protokoll.csv"
+STANDARD_ORIGINAL = "original_"
+STANDARD_VORSCHAU = "vorschau_"
+
+RASTER = 32              # Bilder werden als 32x32 Graustufen verglichen
+MAX_KANTE = 0.9          # Vorschau ist höchstens 90 % so breit und hoch wie das Original
+MIN_KORRELATION = 0.985  # ohne passenden Dateinamen: Inhalt muss fast gleich sein
+MAX_ABWEICHUNG = 8.0     # mittlere Helligkeitsabweichung (0-255)
+MIN_KORRELATION_NAME = 0.80  # bei passendem Dateinamen reicht grobe Ähnlichkeit
+MIN_KONTRAST = 4.0       # fast einfarbige Bilder nur über den Namen zuordnen
+
+Image.MAX_IMAGE_PIXELS = 500_000_000
+
+GROESSE_IM_NAMEN = re.compile(r"[-_ ](\d{2,5})x(\d{2,5})$")
+WORT = r"(?:thumbnail|thumb|tn|small|preview|vorschau|klein|medium|large|original|orig|full|gross|scaled)"
+WORT_VORNE = re.compile(rf"^{WORT}[-_ ]+")
+WORT_HINTEN = re.compile(rf"[-_ ]+{WORT}$")
+
+
+class Abgebrochen(Exception):
+    pass
+
+
+def bild_laden(pfad, kante):
+    """Verkleinertes, richtig gedrehtes RGB-Bild und die echte Größe (Breite, Höhe)."""
+    with Image.open(pfad) as im:
+        breite, hoehe = im.size
+        if im.getexif().get(0x0112, 1) in (5, 6, 7, 8):
+            breite, hoehe = hoehe, breite
+        im.draft("RGB", (kante * 2, kante * 2))  # JPEG gleich verkleinert lesen
+        im = ImageOps.exif_transpose(im)
+        if im.mode.startswith("I;16"):  # 16-Bit-Graustufen
+            im = Image.fromarray((np.asarray(im) >> 8).astype(np.uint8))
+        if "A" in im.getbands() or "transparency" in im.info:
+            im = im.convert("RGBA")
+            im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im)
+        im = im.convert("RGB")
+        im.thumbnail((kante, kante), Image.Resampling.BOX)
+        return im, (breite, hoehe)
+
+
+def namens_schluessel(name, praefixe=()):
+    """Dateiname ohne Präfix, Größenangaben und Wörter wie 'thumb'."""
+    name = name.lower()
+    for praefix in praefixe:
+        if name.startswith(praefix.lower()) and len(name) > len(praefix):
+            name = name[len(praefix):]
+            break
+    while True:
+        neu = GROESSE_IM_NAMEN.sub("", name)
+        neu = WORT_HINTEN.sub("", WORT_VORNE.sub("", neu))
+        if neu == name or not neu:
+            return name
+        name = neu
+
+
+class Bild:
+    def __init__(self, pfad, praefixe=()):
+        self.pfad = pfad
+        klein, (b, h) = bild_laden(pfad, 128)
+        self.klein = klein.convert("L")
+        self.breite, self.hoehe = b, h
+        self.verhaeltnis = b / h
+        treffer = GROESSE_IM_NAMEN.search(pfad.stem)
+        # "foto-300x200", und das Bild ist wirklich so groß: eindeutiges Zeichen
+        self.groesse_im_namen = bool(treffer) and (
+            abs(int(treffer[1]) - b) <= 1 and abs(int(treffer[2]) - h) <= 1)
+        self.schluessel = namens_schluessel(pfad.stem, praefixe)
+
+    def vektor(self, verhaeltnis):
+        """32x32-Raster, bei anderem Seitenverhältnis mittig zugeschnitten."""
+        kasten = None
+        if abs(self.verhaeltnis / verhaeltnis - 1) > 0.03:
+            b, h = self.klein.size
+            if self.verhaeltnis > verhaeltnis:
+                neu = min(b, max(1.0, h * verhaeltnis))
+                kasten = ((b - neu) / 2, 0, (b + neu) / 2, h)
+            else:
+                neu = min(h, max(1.0, b / verhaeltnis))
+                kasten = (0, (h - neu) / 2, b, (h + neu) / 2)
+        im = self.klein.resize((RASTER, RASTER), Image.Resampling.BILINEAR, box=kasten)
+        return np.asarray(im, dtype=np.float32).ravel()
+
+
+def finde_originale(bilder, fortschritt=lambda fertig, gesamt: None, abbruch=lambda: False):
+    """Liefert {Index der Vorschau: Index des größeren Bildes}."""
+    if not bilder:
+        return {}
+    breiten = np.array([b.breite for b in bilder])
+    hoehen = np.array([b.hoehe for b in bilder])
+    schluessel = np.array([b.schluessel for b in bilder])
+    ordner = np.array([str(b.pfad.parent) for b in bilder])
+
+    gruppen = defaultdict(list)
+    for i, b in enumerate(bilder):
+        gruppen[round(b.verhaeltnis, 2) or 0.01].append(i)
+
+    eltern, fertig = {}, 0
+    for verhaeltnis, indizes in gruppen.items():
+        if abbruch():
+            raise Abgebrochen
+        matrix = np.stack([b.vektor(verhaeltnis) for b in bilder])
+        zentriert = matrix - matrix.mean(axis=1, keepdims=True)
+        kontrast = zentriert.std(axis=1)
+        norm = np.linalg.norm(zentriert, axis=1) + 1e-6
+        for i in indizes:
+            if abbruch():
+                raise Abgebrochen
+            fertig += 1
+            fortschritt(fertig, len(bilder))
+            groesser = (breiten * MAX_KANTE >= breiten[i]) & (hoehen * MAX_KANTE >= hoehen[i])
+            if not groesser.any():
+                continue
+            korrelation = zentriert @ zentriert[i] / (norm * norm[i])
+            abweichung = np.abs(matrix - matrix[i]).mean(axis=1)
+            name_gleich = schluessel == schluessel[i]
+            einfarbig = (kontrast < MIN_KONTRAST) | (kontrast[i] < MIN_KONTRAST)
+
+            inhalt = (~einfarbig & (korrelation >= MIN_KORRELATION)
+                      & (abweichung <= MAX_ABWEICHUNG))
+            name = name_gleich & ((korrelation >= MIN_KORRELATION_NAME)
+                                  | (einfarbig & (abweichung <= MAX_ABWEICHUNG)))
+            if bilder[i].groesse_im_namen:
+                # Zuschnitt kann außermittig sein, dann zählt der Name im selben Ordner
+                name |= name_gleich & (ordner == ordner[i])
+            kandidaten = np.flatnonzero(groesser & (inhalt | name))
+            if len(kandidaten):
+                wertung = korrelation[kandidaten] + 0.5 * name_gleich[kandidaten]
+                eltern[i] = int(kandidaten[np.argmax(wertung)])
+    return eltern
+
+
+@dataclass
+class Ergebnis:
+    ordner: Path
+    gruppen: list = field(default_factory=list)    # [(Original, [Vorschaubilder])]
+    allein: list = field(default_factory=list)     # Bilder ohne Gegenstück
+    unlesbar: list = field(default_factory=list)   # [(Pfad, Grund)]
+
+
+def analysiere(ordner, praefixe=(STANDARD_ORIGINAL, STANDARD_VORSCHAU),
+               fortschritt=lambda text, fertig, gesamt: None, abbruch=lambda: False):
+    ordner = Path(ordner)
+    dateien = sorted(p for p in ordner.rglob("*") if p.suffix.lower() in ENDUNGEN and p.is_file())
+    ergebnis = Ergebnis(ordner)
+
+    def lesen(pfad):
+        if abbruch():
+            return None, "abgebrochen"
+        try:
+            return Bild(pfad, praefixe), None
+        except Exception as e:  # kaputte Dateien lösen in Pillow alles Mögliche aus
+            return None, "kein lesbares Bild" if isinstance(e, Image.UnidentifiedImageError) else str(e)
+
+    bilder = []
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        for nr, (pfad, (bild, fehler)) in enumerate(zip(dateien, pool.map(lesen, dateien)), 1):
+            if bild:
+                bilder.append(bild)
+            else:
+                ergebnis.unlesbar.append((pfad, fehler))
+            fortschritt("Lese Bilder", nr, len(dateien))
+    if abbruch():
+        raise Abgebrochen
+
+    eltern = finde_originale(bilder, lambda n, g: fortschritt("Vergleiche", n, g), abbruch)
+    vorschau_von = defaultdict(list)
+    for i, ziel in eltern.items():
+        while ziel in eltern:  # mehrere Größen: bis zum größten Bild hochgehen
+            ziel = eltern[ziel]
+        vorschau_von[ziel].append(i)
+    for original in sorted(vorschau_von):
+        vorschauen = sorted((bilder[i] for i in vorschau_von[original]), key=lambda b: -b.breite * b.hoehe)
+        ergebnis.gruppen.append((bilder[original], vorschauen))
+    ergebnis.allein = [b for i, b in enumerate(bilder) if i not in eltern and i not in vorschau_von]
+    return ergebnis
+
+
+def pruefe_praefixe(original, vorschau):
+    """Fehlertext oder None."""
+    for praefix in (original, vorschau):
+        if not praefix.strip():
+            return "Bitte beide Präfixe ausfüllen."
+        if re.search(r'[<>:"/\\|?*\x00-\x1f]', praefix) or praefix != praefix.lstrip():
+            return f"Das Präfix „{praefix}“ enthält Zeichen, die in Dateinamen nicht erlaubt sind."
+    a, b = original.lower(), vorschau.lower()
+    if a.startswith(b) or b.startswith(a):
+        return "Die beiden Präfixe müssen sich klar unterscheiden."
+    return None
+
+
+def neuer_pfad(pfad, praefix, praefixe):
+    """Zielpfad oder None, wenn schon ein Präfix davorsteht."""
+    if pfad.name.lower().startswith(tuple(p.lower() for p in praefixe)):
+        return None
+    return pfad.with_name(praefix + pfad.name)
+
+
+def erstelle_plan(ergebnis, original, vorschau):
+    """[(alter Pfad, neuer Pfad)]"""
+    plan = []
+    for bild, vorschauen in ergebnis.gruppen:
+        for b, praefix in [(bild, original), *((v, vorschau) for v in vorschauen)]:
+            ziel = neuer_pfad(b.pfad, praefix, (original, vorschau))
+            if ziel:
+                plan.append((b.pfad, ziel))
+    return plan
+
+
+def _grund(fehler):
+    if isinstance(fehler, PermissionError):
+        return "kein Zugriff, vielleicht in einem anderen Programm geöffnet"
+    return fehler.strerror or str(fehler)
+
+
+def umbenennen(ordner, plan):
+    """Benennt um und liefert [(alter Pfad, neuer Pfad, Fehlertext oder None)]."""
+    protokoll = Path(ordner) / PROTOKOLL
+    neu = not protokoll.exists()
+    meldungen = []
+    # Ohne Protokoll kein Umbenennen: scheitert das Öffnen, ist noch nichts geändert
+    with open(protokoll, "a", newline="", encoding="utf-8-sig" if neu else "utf-8") as f:
+        schreiber = csv.writer(f, delimiter=";")
+        if neu:
+            schreiber.writerow(["alt", "neu"])
+        for alt, ziel in plan:
+            if ziel.exists():
+                meldungen.append((alt, ziel, f"{ziel.name} gibt es schon"))
+                continue
+            try:
+                alt.rename(ziel)
+            except OSError as e:
+                meldungen.append((alt, ziel, _grund(e)))
+                continue
+            schreiber.writerow([alt.relative_to(ordner), ziel.relative_to(ordner)])
+            f.flush()
+            meldungen.append((alt, ziel, None))
+    if neu and all(fehler for _, _, fehler in meldungen):
+        protokoll.unlink()
+    return meldungen
+
+
+def rueckgaengig(ordner):
+    """Gibt allen Dateien aus dem Protokoll ihren alten Namen zurück."""
+    ordner = Path(ordner)
+    protokoll = ordner / PROTOKOLL
+    with open(protokoll, newline="", encoding="utf-8-sig") as f:
+        zeilen = [z for z in list(csv.reader(f, delimiter=";"))[1:] if len(z) == 2]
+    offen, meldungen = [], []
+    for alt, neu in reversed(zeilen):
+        quelle, ziel = ordner / neu, ordner / alt
+        fehler = None
+        if not quelle.exists():
+            fehler = "Datei ist nicht mehr da"
+        elif ziel.exists():
+            fehler = f"{ziel.name} gibt es schon"
+        else:
+            try:
+                quelle.rename(ziel)
+            except OSError as e:
+                fehler = _grund(e)
+        if fehler:
+            offen.append((alt, neu))
+        meldungen.append((quelle, ziel, fehler))
+    if offen:
+        with open(protokoll, "w", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f, delimiter=";").writerows([("alt", "neu"), *reversed(offen)])
+    else:
+        protokoll.unlink()
+    return meldungen
