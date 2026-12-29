@@ -28,8 +28,15 @@ VSVersionInfo(
 )
 "@ | Set-Content "build\version_info.txt" -Encoding utf8
 
-python -m PyInstaller --noconfirm --windowed --name Bildsortierer `
-    --icon "$root\installer\app.ico" --add-data "$root\installer\app.ico;." --version-file "$root\build\version_info.txt" `
+# OpenCV und das enthaltene FFmpeg verlangen, dass ihre Lizenztexte beiliegen
+$python = if (Test-Path ".venv\Scripts\python.exe") { ".venv\Scripts\python.exe" } else { "python" }
+New-Item -ItemType Directory -Force build\lizenzen | Out-Null
+$pakete = & $python -c "import cv2, os; print(os.path.dirname(os.path.dirname(cv2.__file__)))"
+$lizenzen = Get-ChildItem "$pakete\cv2", "$pakete\opencv_python_headless-*.dist-info" -Recurse -Filter "LICENSE*"
+if (-not $lizenzen) { throw "Lizenztexte von OpenCV nicht gefunden" }
+$lizenzen | Copy-Item -Destination build\lizenzen -Force
+& $python -m PyInstaller --noconfirm --windowed --name Bildsortierer `
+    --icon "$root\installer\app.ico" --add-data "$root\installer\app.ico;." --add-data "$root\build\lizenzen;lizenzen" --version-file "$root\build\version_info.txt" `
     --distpath dist --workpath build\pyinstaller --specpath build --log-level WARN app.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller fehlgeschlagen" }
 

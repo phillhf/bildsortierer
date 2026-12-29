@@ -1,8 +1,4 @@
-Erste Version.
+- **Videos:** erkennt jetzt auch bei Videos, welche Datei das Original und welche die Vorschau ist. Gefunden werden kleinere Fassungen sowie Ausschnitte und Zusammenschnitte.
+- **Update:** das Programm sucht beim Start nach einer neuen Version und installiert sie auf Knopfdruck
 
-- Durchsucht einen Ordner mit allen Unterordnern und erkennt am Bildinhalt, welches Bild das Original und welches ein Vorschaubild ist
-- Zeigt jede Zuordnung mit beiden Bildern an, bevor etwas umbenannt wird
-- Präfixe frei wählbar, Umbenennen lässt sich rückgängig machen
-- Installer und Deinstallation, ohne Administratorrechte
-
-**Installation:** `Bildsortierer-Setup-1.0.0.exe` herunterladen und starten. Das Setup ist nicht signiert, deshalb kann Windows beim ersten Start warnen.
+**Installation:** `Bildsortierer-Setup-1.1.0.exe` herunterladen und starten, eine vorhandene Version 1.0.0 wird aktualisiert. Ab jetzt gehen Updates direkt im Programm. Das Setup ist nicht signiert, deshalb kann Windows beim ersten Start warnen.

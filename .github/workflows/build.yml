@@ -57,6 +57,18 @@ jobs:
             $p = Start-Process "$folder\Bildsortierer.exe" -ArgumentList "--selftest" -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "${run}: Selbsttest fehlgeschlagen ($($p.ExitCode))" }
           }
+          # So ruft die Update-Funktion das Setup auf: das Programm läuft noch und startet danach neu
+          $alt = Start-Process "$folder\Bildsortierer.exe" -PassThru
+          Start-Sleep 5
+          if ($alt.HasExited) { throw "Programm startet nicht" }
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RESTARTAPP=1" -PassThru
+          if (-not $p.WaitForExit(120000) -or $p.ExitCode -ne 0) { throw "Update bei laufendem Programm fehlgeschlagen" }
+          Start-Sleep 5
+          $neu = @(Get-Process Bildsortierer -ErrorAction SilentlyContinue)
+          if ($neu.Count -ne 1 -or $neu[0].Id -eq $alt.Id) { throw "Nach dem Update läuft nicht genau die neue Version: $($neu.Count)" }
+          if ($neu[0].Path -ne "$folder\Bildsortierer.exe") { throw "Update liegt am falschen Ort: $($neu[0].Path)" }
+          $neu | Stop-Process -Force
+          Start-Sleep 1
           Start-Process "$folder\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
           for ($i = 0; $i -lt 30 -and (Test-Path $folder); $i++) { Start-Sleep 1 }
           if ((Test-Path $folder) -or (Test-Path $link) -or (Uninstall-Entry)) { throw "Deinstallation unvollständig" }

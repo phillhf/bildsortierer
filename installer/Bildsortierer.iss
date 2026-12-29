@@ -3,6 +3,7 @@
 ;
 ; Ohne Administratorrechte. Einstellungen liegen unter %LOCALAPPDATA%\Bildsortierer.
 ; Stilles Setup:  Bildsortierer-Setup-x.y.z.exe /VERYSILENT [/DIR="D:\Bildsortierer"] [/TASKS="desktopicon"]
+;   [/RESTARTAPP=1 (danach wieder starten, so ruft es die Update-Funktion auf)]
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -47,8 +48,8 @@ Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-de.Welcome=Dieses Setup installiert Bildsortierer {#AppVersion}.%n%nBildsortierer durchsucht einen Ordner, erkennt am Bildinhalt, was Vorschaubild und was Original ist, und setzt ein Präfix vor den Dateinamen.%n%nEs werden keine Administratorrechte benötigt.
-en.Welcome=This setup installs Bildsortierer {#AppVersion}.%n%nBildsortierer searches a folder, tells thumbnails from originals by their content and puts a prefix in front of the file name. The program itself is in German.%n%nNo administrator rights are required.
+de.Welcome=Dieses Setup installiert Bildsortierer {#AppVersion}.%n%nBildsortierer durchsucht einen Ordner, erkennt bei Bildern und Videos am Inhalt, was Vorschau und was Original ist, und setzt ein Präfix vor den Dateinamen.%n%nEs werden keine Administratorrechte benötigt.
+en.Welcome=This setup installs Bildsortierer {#AppVersion}.%n%nBildsortierer searches a folder, tells previews from originals by their content, for pictures and videos, and puts a prefix in front of the file name. The program itself is in German.%n%nNo administrator rights are required.
 de.WelcomeUpdate=Bildsortierer %1 ist bereits installiert in%n%2%n%nDas Setup spielt Version {#AppVersion} ein. Deine Einstellungen bleiben erhalten.
 en.WelcomeUpdate=Bildsortierer %1 is already installed in%n%2%n%nThis setup installs version {#AppVersion}. Your settings are kept.
 de.BadDir=Bitte einen Unterordner auf einer lokalen Festplatte wählen, z. B. C:\Tools\Bildsortierer.
@@ -59,8 +60,8 @@ de.Uninstall=Bildsortierer deinstallieren
 en.Uninstall=Uninstall Bildsortierer
 de.LaunchNow=Bildsortierer jetzt starten
 en.LaunchNow=Start Bildsortierer now
-de.DeleteData=Sollen auch die Einstellungen (zuletzt benutzter Ordner und Präfixe) gelöscht werden?%n%nOrdner: %1%n%nDeine Bilder und die Umbenennungs-Protokolle in den Bilderordnern werden in keinem Fall angefasst.
-en.DeleteData=Should the settings (last folder and prefixes) be deleted as well?%n%nFolder: %1%n%nYour pictures and the rename logs in the picture folders are never touched.
+de.DeleteData=Sollen auch die Einstellungen (zuletzt benutzter Ordner und Präfixe) gelöscht werden?%n%nOrdner: %1%n%nDeine Bilder und Videos und die Umbenennungs-Protokolle in den Bilderordnern werden in keinem Fall angefasst.
+en.DeleteData=Should the settings (last folder and prefixes) be deleted as well?%n%nFolder: %1%n%nYour pictures and videos and the rename logs in the picture folders are never touched.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"
@@ -79,6 +80,7 @@ Name: "{autodesktop}\Bildsortierer"; Filename: "{app}\Bildsortierer.exe"; Workin
 
 [Run]
 Filename: "{app}\Bildsortierer.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchNow}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Bildsortierer.exe"; WorkingDir: "{app}"; Flags: nowait; Check: RestartAfterUpdate
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
@@ -96,6 +98,18 @@ begin
   RegQueryStringValue(HKCU, Key, 'DisplayVersion', OldVersion);
   RegQueryStringValue(HKCU, Key, 'InstallLocation', OldDir);
   Result := True;
+end;
+
+function RestartAfterUpdate(): Boolean;
+begin
+  Result := WizardSilent() and (ExpandConstant('{param:RESTARTAPP|0}') = '1');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  // Beim Update aus dem Programm heraus: ihm Zeit lassen, sich zu beenden
+  if RestartAfterUpdate() then Sleep(2000);
+  Result := '';
 end;
 
 procedure InitializeWizard;

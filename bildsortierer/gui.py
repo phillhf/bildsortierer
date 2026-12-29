@@ -11,7 +11,7 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from PIL import ImageTk
 
-from . import __version__, kern
+from . import __version__, kern, updater
 
 EINSTELLUNGEN = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Bildsortierer" / "einstellungen.json"
 
@@ -42,7 +42,7 @@ class Fenster(tk.Tk):
         self.ordner = tk.StringVar(value=gespeichert.get("ordner", ""))
         self.original = tk.StringVar(value=gespeichert.get("original", kern.STANDARD_ORIGINAL))
         self.vorschau = tk.StringVar(value=gespeichert.get("vorschau", kern.STANDARD_VORSCHAU))
-        self.meldung = tk.StringVar(value="Wähle den Ordner mit deinen Bildern und klicke auf „Bilder prüfen“.")
+        self.meldung = tk.StringVar(value="Wähle den Ordner mit deinen Bildern und Videos und klicke auf „Prüfen“.")
 
         self.ergebnis = None
         self.plan = []
@@ -58,8 +58,12 @@ class Fenster(tk.Tk):
         self.aufbau()
         for variable in (self.ordner, self.original, self.vorschau):
             variable.trace_add("write", lambda *_: self.eingabe_geaendert())
+        self.release = None
+        self.update_schlange = queue.Queue()
         self.knoepfe()
         self.protocol("WM_DELETE_WINDOW", self.schliessen)
+        if getattr(sys, "frozen", False):
+            self.after(500, self.suche_update, True)
 
     def px(self, wert):
         return round(wert * self.faktor)
@@ -109,14 +113,20 @@ class Fenster(tk.Tk):
         aussen = ttk.Frame(self, padding=(p(20), p(14)))
         aussen.pack(fill="both", expand=True)
 
-        ttk.Label(aussen, text="Bildsortierer", style="Titel.TLabel").pack(anchor="w")
-        ttk.Label(aussen, text="Findet zu jedem Vorschaubild das Original und setzt ein Präfix davor.",
+        kopf = ttk.Frame(aussen)
+        kopf.pack(fill="x")
+        ttk.Label(kopf, text="Bildsortierer", style="Titel.TLabel").pack(side="left")
+        self.update_knopf = ttk.Button(kopf, text="Nach Updates suchen", command=self.update_geklickt)
+        self.update_knopf.pack(side="right")
+        self.update_text = ttk.Label(kopf, text=f"Version {__version__}", style="Unter.TLabel")
+        self.update_text.pack(side="right", padx=p(10))
+        ttk.Label(aussen, text="Findet zu jeder Vorschau das Original, bei Bildern und Videos, und setzt ein Präfix davor.",
                   style="Unter.TLabel").pack(anchor="w", pady=(0, p(12)))
 
         rahmen, k = self.karte(aussen)
         rahmen.pack(fill="x")
         k.columnconfigure(1, weight=1)
-        ttk.Label(k, text="Bilderordner", style="Karte.TLabel").grid(row=0, column=0, sticky="w", padx=(0, p(12)))
+        ttk.Label(k, text="Ordner", style="Karte.TLabel").grid(row=0, column=0, sticky="w", padx=(0, p(12)))
         self.ordner_feld = ttk.Entry(k, textvariable=self.ordner)
         self.ordner_feld.grid(row=0, column=1, sticky="ew")
         self.waehlen_knopf = ttk.Button(k, text="Ordner wählen …", command=self.waehlen)
@@ -130,7 +140,7 @@ class Fenster(tk.Tk):
             feld = ttk.Entry(zeile, textvariable=variable, width=16)
             feld.pack(side="left", padx=(0, p(18)))
             self.praefix_felder.append(feld)
-        self.pruefen_knopf = ttk.Button(k, text="Bilder prüfen", style="Akzent.TButton", command=self.pruefen)
+        self.pruefen_knopf = ttk.Button(k, text="Prüfen", style="Akzent.TButton", command=self.pruefen)
         self.pruefen_knopf.grid(row=1, column=2, sticky="ew", padx=(p(10), 0), pady=(p(10), 0))
 
         # Fußzeile zuerst packen, damit sie in kleinen Fenstern sichtbar bleibt
@@ -156,8 +166,8 @@ class Fenster(tk.Tk):
         k.columnconfigure(0, weight=1)
         k.rowconfigure(0, weight=1)
         self.liste = ttk.Treeview(k, columns=("groesse", "neu", "status"), selectmode="browse")
-        for spalte, titel, breite in (("#0", "Datei", 270), ("groesse", "Größe", 90),
-                                      ("neu", "Neuer Name", 230), ("status", "Status", 130)):
+        for spalte, titel, breite in (("#0", "Datei", 250), ("groesse", "Größe", 145),
+                                      ("neu", "Neuer Name", 215), ("status", "Status", 130)):
             self.liste.heading(spalte, text=titel, anchor="w")
             self.liste.column(spalte, width=p(breite), minwidth=p(60), stretch=spalte != "groesse", anchor="w")
         self.liste.tag_configure("original", font=("Segoe UI Semibold", 10))
@@ -176,7 +186,7 @@ class Fenster(tk.Tk):
         rahmen.pack_propagate(False)
         k.columnconfigure(0, weight=1)
         self.ansichten = []
-        for nr, titel in enumerate(("Original", "Vorschaubild")):
+        for nr, titel in enumerate(("Original", "Vorschau")):
             ttk.Label(k, text=titel, style="Kopf.TLabel").grid(row=nr * 3, column=0, sticky="w")
             halter = tk.Frame(k, bg=GRUND, height=p(40))
             halter.grid(row=nr * 3 + 1, column=0, sticky="nsew", pady=(p(4), p(2)))
@@ -214,7 +224,7 @@ class Fenster(tk.Tk):
 
     def knoepfe(self):
         ordner = self.ordner_pfad()
-        self.pruefen_knopf.configure(text="Abbrechen" if self.arbeitet else "Bilder prüfen")
+        self.pruefen_knopf.configure(text="Abbrechen" if self.arbeitet else "Prüfen")
         self.pruefen_knopf.state(["!disabled" if ordner or self.arbeitet else "disabled"])
         if self.arbeitet:
             self.balken.pack(side="bottom", fill="x", pady=(self.px(10), 0), before=self.mitte)
@@ -228,13 +238,14 @@ class Fenster(tk.Tk):
         anzahl = len(self.plan)
         self.umbenennen_knopf.configure(text="1 Datei umbenennen" if anzahl == 1 else
                                         f"{anzahl} Dateien umbenennen" if anzahl else "Umbenennen")
+        self.update_knopf.state([frei])
         self.umbenennen_knopf.state(["!disabled" if anzahl and not self.arbeitet else "disabled"])
 
     def eingabe_geaendert(self):
         # Eine Liste zu anderen Eingaben wäre irreführend
         if self.ergebnis:
             self.leeren()
-            self.meldung.set("Eingaben geändert. Klicke noch einmal auf „Bilder prüfen“.")
+            self.meldung.set("Eingaben geändert. Klicke noch einmal auf „Prüfen“.")
         self.knoepfe()
 
     def leeren(self):
@@ -253,7 +264,7 @@ class Fenster(tk.Tk):
     # ---- Prüfen
 
     def waehlen(self):
-        auswahl = filedialog.askdirectory(parent=self, title="Ordner mit den Bildern",
+        auswahl = filedialog.askdirectory(parent=self, title="Ordner mit den Bildern und Videos",
                                           initialdir=self.ordner_pfad() or None)
         if auswahl:
             self.ordner.set(str(Path(auswahl)))
@@ -272,7 +283,7 @@ class Fenster(tk.Tk):
         self.abbruch = threading.Event()
         self.arbeitet = True
         self.knoepfe()
-        self.meldung.set("Suche Bilder …")
+        self.meldung.set("Suche Bilder und Videos …")
         threading.Thread(target=self.arbeit, daemon=True, args=(
             self.ordner_pfad(), (self.original.get(), self.vorschau.get()), self.abbruch, self.warteschlange)).start()
         self.after(50, self.abholen)
@@ -324,7 +335,7 @@ class Fenster(tk.Tk):
             ziel = ziele.get(bild.pfad)
             nummer = self.liste.insert(
                 eltern, "end", text=str(bild.pfad.relative_to(ergebnis.ordner)), open=True, tags=(tag,),
-                values=(f"{bild.breite} × {bild.hoehe}", ziel.name if ziel else "",
+                values=(bild.groesse, ziel.name if ziel else "",
                         "wird umbenannt" if ziel else "hat schon ein Präfix" if original else "bleibt unverändert"))
             self.zeilen[nummer] = (bild, original)
             self.zeile_von[bild.pfad] = nummer
@@ -348,11 +359,11 @@ class Fenster(tk.Tk):
 
         vorschauen = sum(len(v) for _, v in ergebnis.gruppen)
         if not (ergebnis.gruppen or ergebnis.allein or ergebnis.unlesbar):
-            self.meldung.set("In diesem Ordner sind keine Bilder.")
+            self.meldung.set("In diesem Ordner sind keine Bilder oder Videos.")
         elif not ergebnis.gruppen:
-            self.meldung.set("Keine zusammengehörenden Bilder gefunden, es gibt nichts umzubenennen.")
+            self.meldung.set("Keine zusammengehörenden Dateien gefunden, es gibt nichts umzubenennen.")
         else:
-            text = f"Originale: {len(ergebnis.gruppen)}, Vorschaubilder: {vorschauen}, " \
+            text = f"Originale: {len(ergebnis.gruppen)}, Vorschauen: {vorschauen}, " \
                    f"ohne Gegenstück: {len(ergebnis.allein)}. "
             self.meldung.set(text + ("Bitte kurz durchsehen, dann umbenennen." if self.plan
                                      else "Alle haben schon ein Präfix."))
@@ -383,14 +394,82 @@ class Fenster(tk.Tk):
             foto = None
             if b:
                 try:
-                    klein, _ = kern.bild_laden(b.pfad, self.px(255))
+                    klein = kern.standbild(b.pfad, self.px(255))
                     klein.thumbnail((self.px(255), max(feld.master.winfo_height(), self.px(40))))
                     foto = ImageTk.PhotoImage(klein, master=self)
                     self.fotos.append(foto)
                 except (OSError, ValueError):
-                    hinweis = "Bild lässt sich nicht anzeigen"
+                    hinweis = "lässt sich nicht anzeigen"
             feld.configure(image=foto or "", text=hinweis)
-            text.configure(text=f"{b.pfad.name}\n{b.breite} × {b.hoehe}" if b else "")
+            text.configure(text=f"{b.pfad.name}\n{b.groesse}" if b else "")
+
+    # ---- Update
+
+    def im_hintergrund(self, arbeit, fertig):
+        """Führt arbeit(melde) in einem Thread aus und ruft fertig(Ergebnis, Fehler) im Fenster auf."""
+        def lauf():
+            try:
+                self.update_schlange.put((fertig, (arbeit(lambda *s: self.update_schlange.put((self.lade_stand, s))),
+                                                   None)))
+            except Exception as e:  # kein Netz, GitHub nicht erreichbar, Datenträger voll …
+                self.update_schlange.put((fertig, (None, e)))
+
+        def abholen():
+            zuletzt = None
+            while not self.update_schlange.empty():
+                funktion, werte = zuletzt = self.update_schlange.get()
+                funktion(*werte)
+            if not (zuletzt and zuletzt[0] == fertig):
+                self.after(100, abholen)
+
+        threading.Thread(target=lauf, daemon=True).start()
+        self.after(100, abholen)
+
+    def suche_update(self, still=False):
+        self.update_knopf.configure(text="Suche …", command=lambda: None)
+
+        def fertig(release, fehler):
+            self.release = release
+            self.update_knopf.configure(text="Nach Updates suchen", command=self.update_geklickt)
+            if release:
+                self.update_text.configure(text=f"Version {release.version} ist da, du hast {__version__}")
+                self.update_knopf.configure(text="Jetzt aktualisieren", style="Akzent.TButton")
+            elif fehler and not still:
+                self.update_text.configure(text=f"Version {__version__}, GitHub ist gerade nicht erreichbar")
+            elif not fehler:
+                self.update_text.configure(text=f"Version {__version__} ist aktuell")
+        self.im_hintergrund(lambda _: updater.suche(), fertig)
+
+    def update_geklickt(self):
+        if not self.release:
+            self.suche_update()
+            return
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo("Update", "Aus dem Quelltext gestartet: bitte mit git aktualisieren.", parent=self)
+            return
+        if not messagebox.askyesno("Update", f"Version {self.release.version} laden und installieren?\n\n"
+                                   "Der Bildsortierer schließt sich dabei und startet danach neu.", parent=self):
+            return
+        self.arbeitet = True  # währenddessen nichts anderes anfangen
+        self.knoepfe()
+        self.pruefen_knopf.state(["disabled"])
+        self.im_hintergrund(lambda melde: updater.lade(self.release, melde), self.update_geladen)
+
+    def lade_stand(self, fertig, gesamt):
+        self.meldung.set(f"Lade Update: {fertig / 1e6:.0f} von {gesamt / 1e6:.0f} MB")
+        self.balken["value"] = fertig / max(gesamt, 1)
+
+    def update_geladen(self, setup, fehler):
+        if not fehler:
+            try:
+                updater.starte_setup(setup)
+                self.schliessen()
+                return
+            except OSError as e:
+                fehler = e
+        self.arbeitet = False
+        self.meldung.set(f"Update nicht installiert: {fehler}. Es wurde nichts geändert.")
+        self.knoepfe()
 
     # ---- Umbenennen und zurück
 
@@ -428,7 +507,7 @@ class Fenster(tk.Tk):
 
     def rueckgaengig(self):
         ordner = self.ordner_pfad()
-        if not messagebox.askyesno("Rückgängig machen", f"Allen umbenannten Bildern in\n{ordner}\n"
+        if not messagebox.askyesno("Rückgängig machen", f"Allen umbenannten Dateien in\n{ordner}\n"
                                    "ihren alten Namen zurückgeben?", parent=self):
             return
         try:

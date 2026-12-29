@@ -1,4 +1,4 @@
-"""Erkennt Vorschaubilder und Originale am Bildinhalt und benennt sie um (ohne Oberfläche)."""
+"""Erkennt Vorschauen und Originale von Bildern und Videos am Inhalt und benennt sie um (ohne Oberfläche)."""
 import csv
 import os
 import re
@@ -9,6 +9,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
+
+from . import video
 
 ENDUNGEN = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".avif"}
 PROTOKOLL = "umbenennung_protokoll.csv"
@@ -80,6 +82,10 @@ class Bild:
             abs(int(treffer[1]) - b) <= 1 and abs(int(treffer[2]) - h) <= 1)
         self.schluessel = namens_schluessel(pfad.stem, praefixe)
 
+    @property
+    def groesse(self):
+        return f"{self.breite} × {self.hoehe}"
+
     def vektor(self, verhaeltnis):
         """32x32-Raster, bei anderem Seitenverhältnis mittig zugeschnitten."""
         kasten = None
@@ -147,36 +153,58 @@ def finde_originale(bilder, fortschritt=lambda fertig, gesamt: None, abbruch=lam
 class Ergebnis:
     ordner: Path
     gruppen: list = field(default_factory=list)    # [(Original, [Vorschaubilder])]
-    allein: list = field(default_factory=list)     # Bilder ohne Gegenstück
+    allein: list = field(default_factory=list)     # Bilder und Videos ohne Gegenstück
     unlesbar: list = field(default_factory=list)   # [(Pfad, Grund)]
+
+
+def ist_video(pfad):
+    return pfad.suffix.lower() in video.ENDUNGEN
+
+
+def standbild(pfad, kante):
+    """Verkleinertes Bild für die Anzeige, bei Videos aus der Mitte."""
+    return video.standbild(pfad, kante) if ist_video(pfad) else bild_laden(pfad, kante)[0]
 
 
 def analysiere(ordner, praefixe=(STANDARD_ORIGINAL, STANDARD_VORSCHAU),
                fortschritt=lambda text, fertig, gesamt: None, abbruch=lambda: False):
     ordner = Path(ordner)
-    dateien = sorted(p for p in ordner.rglob("*") if p.suffix.lower() in ENDUNGEN and p.is_file())
+    dateien = sorted(p for p in ordner.rglob("*")
+                     if p.suffix.lower() in ENDUNGEN | video.ENDUNGEN and p.is_file())
     ergebnis = Ergebnis(ordner)
 
     def lesen(pfad):
         if abbruch():
             return None, "abgebrochen"
         try:
+            if ist_video(pfad):
+                schluessel = namens_schluessel(video.zerlege_namen(pfad.stem.lower()), praefixe)
+                return video.Video(pfad, schluessel, abbruch), None
             return Bild(pfad, praefixe), None
         except Exception as e:  # kaputte Dateien lösen in Pillow alles Mögliche aus
             return None, "kein lesbares Bild" if isinstance(e, Image.UnidentifiedImageError) else str(e)
 
-    bilder = []
+    bilder, videos = [], []
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         for nr, (pfad, (bild, fehler)) in enumerate(zip(dateien, pool.map(lesen, dateien)), 1):
             if bild:
-                bilder.append(bild)
+                (videos if ist_video(pfad) else bilder).append(bild)
             else:
                 ergebnis.unlesbar.append((pfad, fehler))
-            fortschritt("Lese Bilder", nr, len(dateien))
+            fortschritt("Lese Dateien", nr, len(dateien))
     if abbruch():
         raise Abgebrochen
 
-    eltern = finde_originale(bilder, lambda n, g: fortschritt("Vergleiche", n, g), abbruch)
+    eltern = finde_originale(bilder, lambda n, g: fortschritt("Vergleiche Bilder", n, g), abbruch)
+    _gruppieren(ergebnis, bilder, eltern)
+    eltern = video.finde_originale(videos, fortschritt, abbruch)
+    if abbruch():
+        raise Abgebrochen
+    _gruppieren(ergebnis, videos, eltern)
+    return ergebnis
+
+
+def _gruppieren(ergebnis, bilder, eltern):
     vorschau_von = defaultdict(list)
     for i, ziel in eltern.items():
         while ziel in eltern:  # mehrere Größen: bis zum größten Bild hochgehen
@@ -185,8 +213,7 @@ def analysiere(ordner, praefixe=(STANDARD_ORIGINAL, STANDARD_VORSCHAU),
     for original in sorted(vorschau_von):
         vorschauen = sorted((bilder[i] for i in vorschau_von[original]), key=lambda b: -b.breite * b.hoehe)
         ergebnis.gruppen.append((bilder[original], vorschauen))
-    ergebnis.allein = [b for i, b in enumerate(bilder) if i not in eltern and i not in vorschau_von]
-    return ergebnis
+    ergebnis.allein += [b for i, b in enumerate(bilder) if i not in eltern and i not in vorschau_von]
 
 
 def pruefe_praefixe(original, vorschau):
