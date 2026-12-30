@@ -1,6 +1,7 @@
-"""Erkennt, welches Video die kleinere oder gekürzte Fassung eines anderen ist."""
+"""Erkennt, welches Video die kleinere oder gekürzte Fassung eines anderen ist und welches Bild ein Standbild daraus."""
 import os
 import re
+from collections import defaultdict
 
 # Vor dem Import: keine Decoder-Meldungen
 os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
@@ -20,6 +21,9 @@ MIN_KONTRAST = 4.0
 MIN_KORRELATION = 0.97        # gleiche Länge, kleinere Auflösung
 MIN_KORRELATION_NAME = 0.90   # dasselbe bei passendem Dateinamen
 MIN_KORRELATION_AUSSCHNITT = 0.985  # gekürzte Fassung: strenger, ähnliche Szenen sind häufig
+MIN_KORRELATION_STANDBILD = 0.985
+MIN_KORRELATION_STANDBILD_NAME = 0.90  # bei passendem Namen, etwa mit aufgemaltem Abspielknopf
+MAX_ABWEICHUNG_STANDBILD = 12.0  # mittlere Helligkeitsabweichung (0-255)
 ABSTAND = 0.12                # Sekunden zwischen den Bildern bei der Suche nach Ausschnitten
 MAX_DICHT = 36000             # so viele Bilder höchstens, begrenzt den Speicher bei langen Videos
 
@@ -62,8 +66,8 @@ def _klein(bild, kante=128):
     return cv2.cvtColor(bild, cv2.COLOR_BGR2GRAY)
 
 
-def _vektor(klein, verhaeltnis):
-    """Auf das Seitenverhältnis zugeschnittenes 32x32-Raster, normiert; None bei zu wenig Inhalt."""
+def _raster(klein, verhaeltnis):
+    """Mittig auf das Seitenverhältnis zugeschnittenes 32x32-Raster."""
     h, b = klein.shape
     if abs(b / h / verhaeltnis - 1) > 0.03:
         if b / h > verhaeltnis:
@@ -72,11 +76,19 @@ def _vektor(klein, verhaeltnis):
         else:
             neu = min(h, max(1, round(b / verhaeltnis)))
             klein = klein[(h - neu) // 2:(h - neu) // 2 + neu]
-    v = cv2.resize(klein, (RASTER, RASTER), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
-    v -= v.mean()
+    return cv2.resize(klein, (RASTER, RASTER), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+
+
+def _normiert(raster):
+    """Vergleichbarer Vektor oder None bei zu wenig Inhalt."""
+    v = raster - raster.mean()
     if v.std() < MIN_KONTRAST:
         return None
     return v / np.linalg.norm(v)
+
+
+def _vektor(klein, verhaeltnis):
+    return _normiert(_raster(klein, verhaeltnis))
 
 
 def _dauer_zaehlen(cap, abbruch):
@@ -143,6 +155,9 @@ class Video:
                         fortschritt(min(1.0, zeit / self.dauer) if self.dauer else 0)
             self._dicht = liste
         return self._dicht
+
+    def vergiss(self):
+        self._dicht = None
 
 
 def _gleiche_laenge(a, b):
@@ -235,6 +250,67 @@ def finde_originale(videos, fortschritt=lambda text, fertig, gesamt: None, abbru
                 eltern[i] = j
                 break
     return eltern
+
+
+def finde_standbilder(bilder, videos, fortschritt=lambda text, fertig, gesamt: None, abbruch=lambda: False):
+    """Liefert {Index des Bildes: Index des Videos, aus dem es stammt}."""
+    beste = {}  # Bild -> (Wertung, Video)
+    for j, v in enumerate(videos):
+        # Größer als das Video: dann ist das Bild das Original, etwa ein Foto in einer Diaschau
+        gruppen = defaultdict(list)
+        for i, b in enumerate(bilder):
+            if b.breite <= v.breite * 1.02 and b.hoehe <= v.hoehe * 1.02:
+                gruppen[round(b.verhaeltnis, 2) or 0.01].append(i)
+        if not gruppen:
+            continue
+        text = f"Suche Standbilder in {v.pfad.name}, Prozent"
+        fortschritt(text, 0, 100)
+        dicht = v.dicht(abbruch, lambda teil: fortschritt(text, round(teil * 100), 100))
+        with _Offen(v.pfad) as cap:
+            for verhaeltnis, indizes in gruppen.items():
+                stellen = [(zeit, w) for zeit, klein in dicht if (w := _vektor(klein, verhaeltnis)) is not None]
+                if not stellen:
+                    continue
+                matrix = np.stack([w for _, w in stellen])
+                for i in indizes:
+                    if abbruch():
+                        return {}
+                    raster = _raster(np.asarray(bilder[i].klein), verhaeltnis)
+                    gesucht = _normiert(raster)
+                    if gesucht is None:
+                        continue
+                    name = bilder[i].schluessel == v.schluessel
+                    aehnlich = matrix @ gesucht
+                    if aehnlich.max() < (0.7 if name else 0.85):
+                        continue
+                    wert = _bestes_bild(cap, v, raster, gesucht, verhaeltnis,
+                                        [stellen[s][0] for s in np.argsort(-aehnlich)[:3]], name)
+                    if wert and wert + 0.5 * name > beste.get(i, (0,))[0]:
+                        beste[i] = (wert + 0.5 * name, j)
+        v.vergiss()
+    return {i: j for i, (_, j) in beste.items()}
+
+
+def _bestes_bild(cap, video, raster, gesucht, verhaeltnis, zeiten, name):
+    """Beste Übereinstimmung rund um die Stellen oder 0, wenn keine reicht."""
+    bester = 0.0
+    for mitte in zeiten:
+        bild = _bild_bei(cap, mitte - video.abstand * 1.5)
+        while bild is not None:
+            anderes = _raster(_klein(bild), verhaeltnis)
+            w = _normiert(anderes)
+            if w is not None:
+                wert = float(gesucht @ w)
+                if name and wert >= MIN_KORRELATION_STANDBILD_NAME or (
+                        wert >= MIN_KORRELATION_STANDBILD
+                        and np.abs(anderes - raster).mean() <= MAX_ABWEICHUNG_STANDBILD):
+                    bester = max(bester, wert)
+            ok, bild = cap.read()
+            if not ok or cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 > mitte + video.abstand * 1.5:
+                break
+        if bester:
+            break
+    return bester
 
 
 def standbild(pfad, kante):

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from bildsortierer import kern  # noqa: E402
@@ -74,11 +75,37 @@ class Videos(unittest.TestCase):
         schreibe(self.ordner / "fremd.mp4", Film(4, 6), 320, 180)
         self.assertEqual(self.gruppen(), {"lang.mp4": {"abc.mp4", "schnitt.mp4", "lang_teaser.mp4"}})
 
+    def test_standbilder(self):
+        a, b = Film(11, 10), Film(12, 10)
+        schreibe(self.ordner / "film.mp4", a, 640, 360)
+        schreibe(self.ordner / "film-180p.mp4", a, 320, 180)
+        schreibe(self.ordner / "tour.mp4", b, 640, 360)
+
+        def bild(name, inhalt):
+            Image.fromarray(inhalt[:, :, ::-1]).save(self.ordner / name)
+        bild("q7.jpg", a.bild(4.36, 640, 360))             # anderer Name, zwei Größen
+        bild("q7-160x90.jpg", a.bild(4.36, 160, 90))
+        bild("rund.png", a.bild(7.2, 640, 360)[:, 140:500])  # quadratisch zugeschnitten
+        knopf = b.bild(2.0, 320, 180)
+        cv2.circle(knopf, (160, 90), 18, (255, 255, 255), -1)
+        bild("tour_thumb.jpg", knopf)                      # mit Abspielknopf, Name passt
+        bild("foto.jpg", b.bild(5.0, 1600, 900))           # größer als das Video: bleibt Original
+        bild("fremd.jpg", Film(13, 5).bild(1, 320, 180))
+        ergebnis = kern.analysiere(self.ordner)
+        self.assertEqual({o.pfad.name: {v.pfad.name for v in vs} for o, vs in ergebnis.gruppen},
+                         {"film.mp4": {"film-180p.mp4", "q7.jpg", "q7-160x90.jpg", "rund.png"},
+                          "tour.mp4": {"tour_thumb.jpg"}})
+        self.assertEqual({x.pfad.name for x in ergebnis.allein}, {"foto.jpg", "fremd.jpg"})
+
     def test_gleiche_kulisse_ist_nicht_dasselbe_video(self):
         kulisse = np.random.default_rng(9).integers(0, 256, (6, 9, 3), dtype=np.uint8)
         schreibe(self.ordner / "folge1.mp4", Film(5, 20, kulisse), 640, 360)
         schreibe(self.ordner / "folge2.mp4", Film(6, 8, kulisse), 320, 180)
         schreibe(self.ordner / "folge3.mp4", Film(7, 20, kulisse), 320, 180)
+        # Standbild aus einem Video, das nicht dabei ist: gleiche Kulisse, andere Figur
+        fremd = Film(5, 20, kulisse)
+        fremd.figur[:] = (0.95, 0.05)
+        Image.fromarray(fremd.bild(1, 320, 180)[:, :, ::-1]).save(self.ordner / "szene.png")
         self.assertEqual(self.gruppen(), {})
 
     def test_kaputt_und_umbenennen(self):

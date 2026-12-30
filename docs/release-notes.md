@@ -1,4 +1,3 @@
-- **Videos:** erkennt jetzt auch bei Videos, welche Datei das Original und welche die Vorschau ist. Gefunden werden kleinere Fassungen sowie Ausschnitte und Zusammenschnitte.
-- **Update:** das Programm sucht beim Start nach einer neuen Version und installiert sie auf Knopfdruck
+- **Standbilder:** ein Bild, das aus einem Video stammt, wird jetzt als Vorschau dieses Videos erkannt, auch zugeschnitten, in mehreren Größen oder mit ganz anderem Namen. Bilder, die größer als das Video sind, bleiben Originale.
 
-**Installation:** `Bildsortierer-Setup-1.1.0.exe` herunterladen und starten, eine vorhandene Version 1.0.0 wird aktualisiert. Ab jetzt gehen Updates direkt im Programm. Das Setup ist nicht signiert, deshalb kann Windows beim ersten Start warnen.
+**Aktualisieren:** in Version 1.1.0 oben rechts auf „Jetzt aktualisieren“ klicken. Sonst `Bildsortierer-Setup-1.2.0.exe` herunterladen und starten. Das Setup ist nicht signiert, deshalb kann Windows beim ersten Start warnen.

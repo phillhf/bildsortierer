@@ -11,6 +11,7 @@ Windows-Programm für heruntergeladene Website-Bilder und -Videos: Es durchsucht
 | `thumbs/x8f3a.jpg` | `thumbs/vorschau_x8f3a.jpg` |
 | `film.mp4` (1920 × 1080) | `original_film.mp4` |
 | `film-360p.webm` | `vorschau_film-360p.webm` |
+| `film-poster.jpg` | `vorschau_film-poster.jpg` |
 
 ## Installation
 
@@ -42,8 +43,8 @@ Windows-Programm für heruntergeladene Website-Bilder und -Videos: Es durchsucht
 - **Kleinere Fassung:** gleiche Länge, geringere Auflösung und derselbe Inhalt an zwölf Stellen. Name, Format und Bildrate dürfen abweichen.
 - **Gekürzte Fassung:** Ausschnitt oder Zusammenschnitt eines längeren Videos. Damit nicht zwei eigenständige Videos verwechselt werden, muss die Auflösung kleiner sein oder der Name passen (`film_teaser.mp4` zu `film.mp4`).
 - Gleich große und gleich lange Fassungen in verschiedener Qualität werden nicht unterschieden.
-- Vorschaubilder zu Videos (ein JPG als Standbild) werden nicht zugeordnet.
-- Lange Videos müssen für die Suche nach Ausschnitten einmal ganz gelesen werden, das kann dauern.
+- **Standbild:** ein Bild, das so im Video vorkommt, gilt als Vorschau des Videos, auch zugeschnitten und mit anderem Namen. Mit aufgemaltem Abspielknopf muss der Name passen (`film_thumb.jpg` zu `film.mp4`). Bilder, die größer als das Video sind, bleiben Originale.
+- Lange Videos müssen für die Suche nach Ausschnitten und Standbildern einmal ganz gelesen werden, das kann dauern.
 
 ### Allgemein
 

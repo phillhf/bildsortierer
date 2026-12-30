@@ -27,7 +27,7 @@ MIN_KONTRAST = 4.0       # fast einfarbige Bilder nur über den Namen zuordnen
 Image.MAX_IMAGE_PIXELS = 500_000_000
 
 GROESSE_IM_NAMEN = re.compile(r"[-_ ](\d{2,5})x(\d{2,5})$")
-WORT = r"(?:thumbnail|thumb|tn|small|preview|vorschau|klein|medium|large|original|orig|full|gross|scaled)"
+WORT = r"(?:thumbnail|thumb|tn|small|preview|vorschau|klein|medium|large|original|orig|full|gross|scaled|poster|cover)"
 WORT_VORNE = re.compile(rf"^{WORT}[-_ ]+")
 WORT_HINTEN = re.compile(rf"[-_ ]+{WORT}$")
 
@@ -200,8 +200,28 @@ def analysiere(ordner, praefixe=(STANDARD_ORIGINAL, STANDARD_VORSCHAU),
     eltern = video.finde_originale(videos, fortschritt, abbruch)
     if abbruch():
         raise Abgebrochen
-    _gruppieren(ergebnis, videos, eltern)
+    filme = Ergebnis(ordner)
+    _gruppieren(filme, videos, eltern)
+    _standbilder_zuordnen(ergebnis, filme, fortschritt, abbruch)
+    ergebnis.gruppen += filme.gruppen
+    ergebnis.allein += filme.allein
     return ergebnis
+
+
+def _standbilder_zuordnen(ergebnis, filme, fortschritt, abbruch):
+    """Verschiebt Bilder, die aus einem Video stammen, samt ihren kleineren Fassungen zu diesem Video."""
+    bildgruppen = ergebnis.gruppen + [(b, []) for b in ergebnis.allein]
+    filmgruppen = filme.gruppen + [(v, []) for v in filme.allein]
+    treffer = video.finde_standbilder([b for b, _ in bildgruppen], [v for v, _ in filmgruppen], fortschritt, abbruch)
+    if abbruch():
+        raise Abgebrochen
+    for i, j in treffer.items():
+        bild, kleinere = bildgruppen[i]
+        filmgruppen[j][1].extend([bild, *kleinere])
+    rest = [g for i, g in enumerate(bildgruppen) if i not in treffer]
+    ergebnis.gruppen, ergebnis.allein = [g for g in rest if g[1]], [b for b, k in rest if not k]
+    filmgruppen.sort(key=lambda g: g[0].pfad)
+    filme.gruppen, filme.allein = [g for g in filmgruppen if g[1]], [v for v, k in filmgruppen if not k]
 
 
 def _gruppieren(ergebnis, bilder, eltern):
