@@ -1,14 +1,16 @@
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from bildsortierer import kern  # noqa: E402
+from bildsortierer import gui, kern  # noqa: E402
 
 
 class Film:
@@ -107,6 +109,76 @@ class Videos(unittest.TestCase):
         fremd.figur[:] = (0.95, 0.05)
         Image.fromarray(fremd.bild(1, 320, 180)[:, :, ::-1]).save(self.ordner / "szene.png")
         self.assertEqual(self.gruppen(), {})
+
+    def test_nach_laenge_in_unterordner(self):
+        a, b = Film(21, 9), Film(22, 4)
+        schreibe(self.ordner / "lang.mp4", a, 640, 360)
+        schreibe(self.ordner / "s" / "x.mp4", a, 320, 180)      # zwei Vorschauen mit gleichem Namen
+        schreibe(self.ordner / "m" / "x.mp4", a, 480, 270)
+        schreibe(self.ordner / "ausschnitt.mp4", a, 320, 180, teile=[(2, 5)])  # kurz, gehört aber zu lang.mp4
+        schreibe(self.ordner / "m" / "allein.mp4", b, 640, 360)
+        Image.fromarray(a.bild(4, 320, 180)[:, :, ::-1]).save(self.ordner / "poster.jpg")
+        Image.fromarray(Film(23, 4).bild(1, 320, 180)).save(self.ordner / "foto.jpg")
+
+        def dateien():
+            return {p.relative_to(self.ordner).as_posix() for p in self.ordner.rglob("*") if p.is_file()}
+        vorher = dateien()
+
+        def ordne(grenzen):
+            plan = kern.erstelle_plan(kern.analysiere(self.ordner), "o_", "v_", grenzen)
+            self.assertFalse([m for m in kern.umbenennen(self.ordner, plan) if m[2]])
+            return dateien() - {kern.PROTOKOLL}
+        self.assertEqual(ordne([5, 60]), {
+            "foto.jpg", "0-5 Sekunden/allein.mp4", "5-60 Sekunden/o_lang.mp4", "5-60 Sekunden/v_x.mp4",
+            "5-60 Sekunden/v_x (2).mp4", "5-60 Sekunden/v_ausschnitt.mp4", "5-60 Sekunden/v_poster.jpg"})
+        # Zweiter Lauf ändert nichts, andere Stufen sortieren um
+        self.assertEqual(kern.erstelle_plan(kern.analysiere(self.ordner), "o_", "v_", [5, 60]), [])
+        self.assertIn("0-60 Sekunden/o_lang.mp4", ordne([60]))
+        self.assertFalse([m for m in kern.rueckgaengig(self.ordner) if m[2]])
+        self.assertEqual(dateien(), vorher)
+        self.assertEqual({p.name for p in self.ordner.iterdir() if p.is_dir()}, {"s", "m"})
+
+    def test_laengenstufen_im_fenster(self):
+        schreibe(self.ordner / "a.mp4", Film(31, 6), 640, 360)
+        schreibe(self.ordner / "a-180p.mp4", Film(31, 6), 320, 180)
+        schreibe(self.ordner / "b.mp4", Film(32, 3), 640, 360)
+        with mock.patch.object(gui, "EINSTELLUNGEN", self.ordner.parent / "e.json"), \
+                mock.patch.object(gui.messagebox, "askyesno", return_value=True):
+            f = gui.Fenster()
+            fehler = []
+            f.report_callback_exception = lambda *a: fehler.append(a)
+
+            def oben():
+                f.update()
+                return [f.liste.item(z, "text") for z in f.liste.get_children()]
+            f.ordner.set(str(self.ordner))
+            f.pruefen_knopf.invoke()
+            ende = time.time() + 60
+            while f.arbeitet and time.time() < ende:
+                f.update()
+                time.sleep(0.01)
+            self.assertEqual((oben(), len(f.plan)), (["Videos 0-60 Sekunden (2)"], 3))
+            # Andere Stufen wirken sofort, ohne neue Prüfung
+            f.stufen.set("5 s, ")
+            self.assertEqual((oben(), f.plan), (["a.mp4", "Ohne Gegenstück (1)"], []))
+            f.stufen.set("5 s")
+            self.assertEqual(oben(), ["Videos 0-5 Sekunden (1)", "Videos über 5 Sekunden (1)"])
+            f.nach_laenge.set("0")
+            self.assertEqual((oben(), len(f.plan)), (["a.mp4", "Ohne Gegenstück (1)"], 2))
+            f.nach_laenge.set("1")
+            f.umbenennen_knopf.invoke()
+            f.update()
+            self.assertTrue((self.ordner / "über 5 Sekunden" / "vorschau_a-180p.mp4").exists())
+            self.assertTrue((self.ordner / "0-5 Sekunden" / "b.mp4").exists())
+            # Nach dem Ändern noch einmal umsortieren, dann alles zurück
+            f.stufen.set("60")
+            self.assertEqual(len(f.plan), 3)
+            f.umbenennen_knopf.invoke()
+            f.zurueck_knopf.invoke()
+            f.update()
+            self.assertEqual({p.name for p in self.ordner.iterdir()}, {"a.mp4", "a-180p.mp4", "b.mp4"})
+            f.schliessen()
+            self.assertEqual(fehler, [])
 
     def test_kaputt_und_umbenennen(self):
         a = Film(8, 6)

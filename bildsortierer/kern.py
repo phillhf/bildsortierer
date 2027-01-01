@@ -2,6 +2,7 @@
 import csv
 import os
 import re
+from bisect import bisect_left
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ ENDUNGEN = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", "
 PROTOKOLL = "umbenennung_protokoll.csv"
 STANDARD_ORIGINAL = "original_"
 STANDARD_VORSCHAU = "vorschau_"
+STANDARD_STUFEN = "60 s, 5 min, 20 min"
 
 RASTER = 32              # Bilder werden als 32x32 Graustufen verglichen
 MAX_KANTE = 0.9          # Vorschau ist höchstens 90 % so breit und hoch wie das Original
@@ -256,15 +258,74 @@ def neuer_pfad(pfad, praefix, praefixe):
     return pfad.with_name(praefix + pfad.name)
 
 
-def erstelle_plan(ergebnis, original, vorschau):
-    """[(alter Pfad, neuer Pfad)]"""
-    plan = []
-    for bild, vorschauen in ergebnis.gruppen:
-        for b, praefix in [(bild, original), *((v, vorschau) for v in vorschauen)]:
-            ziel = neuer_pfad(b.pfad, praefix, (original, vorschau))
-            if ziel:
+def lies_stufen(text):
+    """Grenzen in Sekunden aus einer Eingabe wie „60 s, 5 min, 1 h“; ohne Einheit sind es Sekunden."""
+    grenzen = []
+    for teil in re.split(r"[,;]", text):
+        treffer = re.fullmatch(r"\s*(\d{1,6})\s*(s|sek|sekunden?|m|min|minuten?|h|std|stunden?)?\.?\s*", teil.lower())
+        if not treffer:
+            raise ValueError("Längenstufen bitte so eingeben: 60 s, 5 min, 20 min")
+        einheit = (treffer[2] or "s")[:2]
+        grenzen.append(int(treffer[1]) * (3600 if einheit in ("h", "st") else 60 if einheit[0] == "m" else 1))
+    if grenzen[0] <= 0 or any(a >= b for a, b in zip(grenzen, grenzen[1:])):
+        raise ValueError("Die Längenstufen müssen von kurz nach lang aufsteigen.")
+    return grenzen
+
+
+def stufen_namen(grenzen):
+    """Ordnernamen zu den Grenzen, einer mehr als es Grenzen gibt."""
+    def in_minuten(sekunden):
+        return sekunden > 60 and sekunden % 60 == 0
+
+    namen = []
+    for von, bis in zip([0, *grenzen], grenzen):
+        if not in_minuten(bis):
+            namen.append(f"{von}-{bis} Sekunden")
+        elif von % 60 == 0:
+            namen.append(f"{von // 60}-{bis // 60} Minuten")
+        else:
+            namen.append(f"{von} Sekunden bis {bis // 60} Minuten")
+    letzte = grenzen[-1]
+    return [*namen, f"über {letzte // 60} Minuten" if in_minuten(letzte) else f"über {letzte} Sekunden"]
+
+
+def stufe(film, grenzen):
+    """Nummer der Längenstufe; gerundet wie in der Anzeige, 1:00 zählt also noch zu 0-60 Sekunden."""
+    return bisect_left(grenzen, round(film.dauer))
+
+
+def _freier_pfad(ziel, belegt):
+    """Hängt „ (2)“ usw. an, wenn der Name im Zielordner schon vergeben ist."""
+    frei, nr = ziel, 1
+    while frei.exists() or str(frei).lower() in belegt:
+        nr += 1
+        frei = ziel.with_name(f"{ziel.stem} ({nr}){ziel.suffix}")
+    return frei
+
+
+def erstelle_plan(ergebnis, original, vorschau, grenzen=None):
+    """[(alter Pfad, neuer Pfad)]; mit Grenzen kommen Videos samt Vorschauen in Ordner nach Länge."""
+    plan, belegt = [], set()
+    namen = stufen_namen(grenzen) if grenzen else []
+    for bild, vorschauen in [*ergebnis.gruppen, *((b, None) for b in ergebnis.allein)]:
+        ordner = ergebnis.ordner / namen[stufe(bild, grenzen)] if grenzen and ist_video(bild.pfad) else None
+        for b, praefix in [(bild, original), *((v, vorschau) for v in vorschauen or [])]:
+            ziel = b.pfad
+            if vorschauen is not None:
+                ziel = neuer_pfad(b.pfad, praefix, (original, vorschau)) or b.pfad
+            if ordner and ordner != b.pfad.parent:
+                ziel = _freier_pfad(ordner / ziel.name, belegt)  # gleiche Namen aus verschiedenen Ordnern
+            if ziel != b.pfad:
+                belegt.add(str(ziel).lower())
                 plan.append((b.pfad, ziel))
     return plan
+
+
+def _leeren_ordner_entfernen(pfad):
+    try:
+        pfad.rmdir()  # klappt nur, wenn nichts mehr drin ist
+    except OSError:
+        pass
 
 
 def _grund(fehler):
@@ -274,7 +335,7 @@ def _grund(fehler):
 
 
 def umbenennen(ordner, plan):
-    """Benennt um und liefert [(alter Pfad, neuer Pfad, Fehlertext oder None)]."""
+    """Benennt um, verschiebt und liefert [(alter Pfad, neuer Pfad, Fehlertext oder None)]."""
     protokoll = Path(ordner) / PROTOKOLL
     neu = not protokoll.exists()
     meldungen = []
@@ -287,9 +348,13 @@ def umbenennen(ordner, plan):
             if ziel.exists():
                 meldungen.append((alt, ziel, f"{ziel.name} gibt es schon"))
                 continue
+            neuer_ordner = not ziel.parent.exists()
             try:
+                ziel.parent.mkdir(exist_ok=True)
                 alt.rename(ziel)
             except OSError as e:
+                if neuer_ordner:
+                    _leeren_ordner_entfernen(ziel.parent)
                 meldungen.append((alt, ziel, _grund(e)))
                 continue
             schreiber.writerow([alt.relative_to(ordner), ziel.relative_to(ordner)])
@@ -301,7 +366,7 @@ def umbenennen(ordner, plan):
 
 
 def rueckgaengig(ordner):
-    """Gibt allen Dateien aus dem Protokoll ihren alten Namen zurück."""
+    """Gibt allen Dateien aus dem Protokoll ihren alten Namen und Platz zurück."""
     ordner = Path(ordner)
     protokoll = ordner / PROTOKOLL
     with open(protokoll, newline="", encoding="utf-8-sig") as f:
@@ -316,7 +381,10 @@ def rueckgaengig(ordner):
             fehler = f"{ziel.name} gibt es schon"
         else:
             try:
+                ziel.parent.mkdir(parents=True, exist_ok=True)
                 quelle.rename(ziel)
+                if quelle.parent not in (ziel.parent, ordner):
+                    _leeren_ordner_entfernen(quelle.parent)
             except OSError as e:
                 fehler = _grund(e)
         if fehler:

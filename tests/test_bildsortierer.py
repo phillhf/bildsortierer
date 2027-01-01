@@ -108,6 +108,20 @@ class Kern(Basis):
     def test_leerer_ordner(self):
         self.assertEqual(kern.analysiere(self.ordner).gruppen, [])
 
+    def test_stufen(self):
+        self.assertEqual(kern.stufen_namen(kern.lies_stufen(kern.STANDARD_STUFEN)),
+                         ["0-60 Sekunden", "1-5 Minuten", "5-20 Minuten", "über 20 Minuten"])
+        self.assertEqual(kern.stufen_namen(kern.lies_stufen("30; 5 Min, 1 h")),
+                         ["0-30 Sekunden", "30 Sekunden bis 5 Minuten", "5-60 Minuten", "über 60 Minuten"])
+        self.assertEqual(kern.stufen_namen([60]), ["0-60 Sekunden", "über 60 Sekunden"])
+        film = mock.Mock()
+        for dauer, nr in ((0.4, 0), (60.3, 0), (61, 1), (300, 1), (1201, 3)):
+            film.dauer = dauer
+            self.assertEqual(kern.stufe(film, [60, 300, 1200]), nr, dauer)
+        for text in ("", "abc", "5 min, 60 s", "60, 60", "0", "60,,120", "1.5 min"):
+            with self.assertRaises(ValueError, msg=text):
+                kern.lies_stufen(text)
+
     def test_praefixe(self):
         self.assertIsNone(kern.pruefe_praefixe(O, V))
         for o, v in (("", V), ("a/", V), ("x_", "X_"), ("a_", "a_b")):

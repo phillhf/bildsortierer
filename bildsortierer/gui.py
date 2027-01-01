@@ -42,6 +42,8 @@ class Fenster(tk.Tk):
         self.ordner = tk.StringVar(value=gespeichert.get("ordner", ""))
         self.original = tk.StringVar(value=gespeichert.get("original", kern.STANDARD_ORIGINAL))
         self.vorschau = tk.StringVar(value=gespeichert.get("vorschau", kern.STANDARD_VORSCHAU))
+        self.nach_laenge = tk.StringVar(value=gespeichert.get("nach_laenge", "1"))
+        self.stufen = tk.StringVar(value=gespeichert.get("stufen", kern.STANDARD_STUFEN))
         self.meldung = tk.StringVar(value="Wähle den Ordner mit deinen Bildern und Videos und klicke auf „Prüfen“.")
 
         self.ergebnis = None
@@ -58,6 +60,9 @@ class Fenster(tk.Tk):
         self.aufbau()
         for variable in (self.ordner, self.original, self.vorschau):
             variable.trace_add("write", lambda *_: self.eingabe_geaendert())
+        for variable in (self.nach_laenge, self.stufen):
+            variable.trace_add("write", lambda *_: self.stufen_geaendert())
+        self.zeige_stufen()
         self.release = None
         self.update_schlange = queue.Queue()
         self.knoepfe()
@@ -85,6 +90,8 @@ class Fenster(tk.Tk):
         s.configure("Titel.TLabel", font=("Segoe UI Semibold", 18))
         s.configure("Unter.TLabel", foreground=LEISE)
         s.configure("Kopf.TLabel", background=KARTE, font=fett)
+        s.configure("TCheckbutton", background=KARTE)
+        s.map("TCheckbutton", background=[("active", KARTE)])
         s.configure("TEntry", fieldbackground=KARTE, padding=self.px(6))
         s.map("TEntry", bordercolor=[("focus", AKZENT)])
         s.configure("TButton", background=KARTE, padding=(self.px(14), self.px(6)), relief="raised")
@@ -142,6 +149,17 @@ class Fenster(tk.Tk):
             self.praefix_felder.append(feld)
         self.pruefen_knopf = ttk.Button(k, text="Prüfen", style="Akzent.TButton", command=self.pruefen)
         self.pruefen_knopf.grid(row=1, column=2, sticky="ew", padx=(p(10), 0), pady=(p(10), 0))
+
+        zeile = ttk.Frame(k, style="Karte.TFrame")
+        zeile.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(p(10), 0))
+        ttk.Label(k, text="Videos", style="Karte.TLabel").grid(row=2, column=0, sticky="w", pady=(p(10), 0))
+        self.laenge_haken = ttk.Checkbutton(zeile, text="nach Länge in Unterordner, Stufen bis",
+                                            variable=self.nach_laenge, onvalue="1", offvalue="0")
+        self.laenge_haken.pack(side="left", padx=(0, p(6)))
+        self.stufen_feld = ttk.Entry(zeile, textvariable=self.stufen, width=22)
+        self.stufen_feld.pack(side="left", padx=(0, p(12)))
+        self.stufen_text = ttk.Label(k, style="Leise.TLabel")
+        self.stufen_text.grid(row=3, column=1, columnspan=2, sticky="w", pady=(p(4), 0))
 
         # Fußzeile zuerst packen, damit sie in kleinen Fenstern sichtbar bleibt
         fuss = ttk.Frame(aussen)
@@ -214,7 +232,8 @@ class Fenster(tk.Tk):
             EINSTELLUNGEN.parent.mkdir(parents=True, exist_ok=True)
             EINSTELLUNGEN.write_text(json.dumps({
                 "ordner": self.ordner.get(), "original": self.original.get(),
-                "vorschau": self.vorschau.get()}, ensure_ascii=False, indent=2), encoding="utf-8")
+                "vorschau": self.vorschau.get(), "nach_laenge": self.nach_laenge.get(),
+                "stufen": self.stufen.get()}, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
             pass  # Einstellungen sind nur Bequemlichkeit
 
@@ -231,13 +250,14 @@ class Fenster(tk.Tk):
         else:
             self.balken.pack_forget()
         frei = "disabled" if self.arbeitet else "!disabled"
-        for feld in (self.ordner_feld, self.waehlen_knopf, *self.praefix_felder):
+        for feld in (self.ordner_feld, self.waehlen_knopf, *self.praefix_felder, self.laenge_haken):
             feld.state([frei])
+        self.stufen_feld.state([frei if self.nach_laenge.get() == "1" else "disabled"])
         protokoll = ordner and (ordner / kern.PROTOKOLL).exists()
         self.zurueck_knopf.state(["!disabled" if protokoll and not self.arbeitet else "disabled"])
         anzahl = len(self.plan)
-        self.umbenennen_knopf.configure(text="1 Datei umbenennen" if anzahl == 1 else
-                                        f"{anzahl} Dateien umbenennen" if anzahl else "Umbenennen")
+        self.umbenennen_knopf.configure(text="1 Datei ändern" if anzahl == 1 else
+                                        f"{anzahl} Dateien ändern" if anzahl else "Ändern")
         self.update_knopf.state([frei])
         self.umbenennen_knopf.state(["!disabled" if anzahl and not self.arbeitet else "disabled"])
 
@@ -246,6 +266,28 @@ class Fenster(tk.Tk):
         if self.ergebnis:
             self.leeren()
             self.meldung.set("Eingaben geändert. Klicke noch einmal auf „Prüfen“.")
+        self.knoepfe()
+
+    def grenzen(self):
+        """Längenstufen in Sekunden, None wenn nicht sortiert wird; ValueError bei falscher Eingabe."""
+        return kern.lies_stufen(self.stufen.get()) if self.nach_laenge.get() == "1" else None
+
+    def zeige_stufen(self):
+        try:
+            grenzen = self.grenzen()
+            text = "Ordner: " + "  |  ".join(kern.stufen_namen(grenzen)) if grenzen else \
+                "Videos bleiben in ihrem Ordner."
+            self.stufen_text.configure(text=text, foreground=LEISE)
+        except ValueError as e:
+            self.stufen_text.configure(text=str(e), foreground=ROT)
+
+    def stufen_geaendert(self):
+        """Ordnet die vorhandene Liste neu, die Dateien müssen dafür nicht noch einmal gelesen werden."""
+        self.zeige_stufen()
+        if self.ergebnis and not self.arbeitet:
+            ergebnis = self.ergebnis
+            self.leeren()
+            self.zeige_ergebnis(ergebnis)
         self.knoepfe()
 
     def leeren(self):
@@ -259,6 +301,8 @@ class Fenster(tk.Tk):
     def schliessen(self):
         self.abbruch.set()
         self.speichere_einstellungen()
+        if self.neu_zeichnen:
+            self.after_cancel(self.neu_zeichnen)
         self.destroy()
 
     # ---- Prüfen
@@ -275,6 +319,10 @@ class Fenster(tk.Tk):
             self.meldung.set("Wird abgebrochen …")
             return
         fehler = kern.pruefe_praefixe(self.original.get(), self.vorschau.get())
+        try:
+            self.grenzen()
+        except ValueError as e:
+            fehler = fehler or str(e)
         if fehler:
             messagebox.showwarning("Bildsortierer", fehler, parent=self)
             return
@@ -328,27 +376,56 @@ class Fenster(tk.Tk):
 
     def zeige_ergebnis(self, ergebnis):
         self.ergebnis = ergebnis
-        self.plan = kern.erstelle_plan(ergebnis, self.original.get(), self.vorschau.get())
+        try:
+            grenzen, falsch = self.grenzen(), None
+        except ValueError as e:
+            grenzen, falsch = None, str(e)
+        self.plan = [] if falsch else kern.erstelle_plan(
+            ergebnis, self.original.get(), self.vorschau.get(), grenzen)
         ziele = dict(self.plan)
 
         def zeile(eltern, bild, original, tag=""):
             ziel = ziele.get(bild.pfad)
+            if not ziel:
+                neu, status = "", "hat schon ein Präfix" if original else "bleibt unverändert"
+            else:  # der Zielordner steht in der Überschrift
+                neu = ziel.name
+                status = "wird umbenannt" if ziel.parent == bild.pfad.parent else "wird verschoben"
             nummer = self.liste.insert(
                 eltern, "end", text=str(bild.pfad.relative_to(ergebnis.ordner)), open=True, tags=(tag,),
-                values=(bild.groesse, ziel.name if ziel else "",
-                        "wird umbenannt" if ziel else "hat schon ein Präfix" if original else "bleibt unverändert"))
+                values=(bild.groesse, neu, status))
             self.zeilen[nummer] = (bild, original)
             self.zeile_von[bild.pfad] = nummer
             return nummer
 
-        for original, vorschauen in ergebnis.gruppen:
-            oben = zeile("", original, original, "original")
+        def gruppe(eltern, original, vorschauen):
+            oben = zeile(eltern, original, original, "original")
             for v in vorschauen:
                 zeile(oben, v, original)
-        if ergebnis.allein:
-            oben = self.liste.insert("", "end", text=f"Ohne Gegenstück ({len(ergebnis.allein)})", open=True,
-                                     tags=("original",))
-            for b in ergebnis.allein:
+
+        def ueberschrift(text):
+            return self.liste.insert("", "end", text=text, open=True, tags=("original",))
+
+        def nach_laenge(b):
+            return bool(grenzen) and kern.ist_video(b.pfad)
+
+        for original, vorschauen in ergebnis.gruppen:
+            if not nach_laenge(original):
+                gruppe("", original, vorschauen)
+        for nr, name in enumerate(kern.stufen_namen(grenzen) if grenzen else []):
+            filme = [(o, v) for o, v in [*ergebnis.gruppen, *((b, None) for b in ergebnis.allein)]
+                     if nach_laenge(o) and kern.stufe(o, grenzen) == nr]
+            if filme:
+                oben = ueberschrift(f"Videos {name} ({len(filme)})")
+                for film, vorschauen in sorted(filme, key=lambda g: g[0].dauer):
+                    if vorschauen:
+                        gruppe(oben, film, vorschauen)
+                    else:
+                        zeile(oben, film, None)
+        allein = [b for b in ergebnis.allein if not nach_laenge(b)]
+        if allein:
+            oben = ueberschrift(f"Ohne Gegenstück ({len(allein)})")
+            for b in allein:
                 zeile(oben, b, None, "leise")
         if ergebnis.unlesbar:
             oben = self.liste.insert("", "end", text=f"Nicht lesbar ({len(ergebnis.unlesbar)})", open=True,
@@ -360,17 +437,18 @@ class Fenster(tk.Tk):
         vorschauen = sum(len(v) for _, v in ergebnis.gruppen)
         if not (ergebnis.gruppen or ergebnis.allein or ergebnis.unlesbar):
             self.meldung.set("In diesem Ordner sind keine Bilder oder Videos.")
-        elif not ergebnis.gruppen:
-            self.meldung.set("Keine zusammengehörenden Dateien gefunden, es gibt nichts umzubenennen.")
+        elif falsch:
+            self.meldung.set(falsch)
+        elif not (ergebnis.gruppen or self.plan):
+            self.meldung.set("Keine zusammengehörenden Dateien gefunden, es gibt nichts zu ändern.")
         else:
             text = f"Originale: {len(ergebnis.gruppen)}, Vorschauen: {vorschauen}, " \
                    f"ohne Gegenstück: {len(ergebnis.allein)}. "
-            self.meldung.set(text + ("Bitte kurz durchsehen, dann umbenennen." if self.plan
-                                     else "Alle haben schon ein Präfix."))
-        erste = self.liste.get_children()
-        if erste:
-            kinder = self.liste.get_children(erste[0])
-            self.liste.selection_set(kinder[0] if kinder else erste[0])
+            self.meldung.set(text + ("Bitte kurz durchsehen, dann ändern." if self.plan
+                                     else "Alles ist schon benannt und einsortiert."))
+        if self.zeilen:  # gleich eine Vorschau neben ihrem Original zeigen
+            self.liste.selection_set(next((z for z, (b, o) in self.zeilen.items() if o and b is not o),
+                                          next(iter(self.zeilen))))
 
     def groesse_geaendert(self):
         if self.neu_zeichnen:
@@ -475,14 +553,18 @@ class Fenster(tk.Tk):
 
     def umbenennen(self):
         ordner = self.ergebnis.ordner
-        if not messagebox.askyesno(
-                "Umbenennen", f"{len(self.plan)} Dateien in\n{ordner}\numbenennen?\n\n"
-                "Mit „Rückgängig machen“ bekommst du die alten Namen zurück.", parent=self):
+        verschoben = sum(alt.parent != neu.parent for alt, neu in self.plan)
+        text = f"{len(self.plan)} Dateien in\n{ordner}\numbenennen?\n\n"
+        if verschoben:
+            text = f"{len(self.plan)} Dateien in\n{ordner}\nändern?\n\n" \
+                   f"Davon werden {verschoben} in Unterordner nach Videolänge verschoben.\n\n"
+        if not messagebox.askyesno("Dateien ändern", text + "Mit „Rückgängig machen“ bekommst du die alten Namen "
+                                   "und Plätze zurück.", parent=self):
             return
         try:
             meldungen = kern.umbenennen(ordner, self.plan)
         except OSError as e:
-            messagebox.showerror("Bildsortierer", f"Nichts umbenannt, in den Ordner lässt sich nicht schreiben:\n{e}",
+            messagebox.showerror("Bildsortierer", f"Nichts geändert, in den Ordner lässt sich nicht schreiben:\n{e}",
                                  parent=self)
             return
         bilder = {bild.pfad: bild for bild, _ in self.zeilen.values()}
@@ -492,23 +574,25 @@ class Fenster(tk.Tk):
             nummer = self.zeile_von[alt]
             if fehler:
                 fehlgeschlagen += 1
-                self.liste.set(nummer, "status", f"nicht umbenannt: {fehler}")
+                self.liste.set(nummer, "status", f"nicht geändert: {fehler}")
                 self.liste.item(nummer, tags=("fehler",))
             else:
                 bilder[alt].pfad = neu
                 self.liste.item(nummer, text=str(neu.relative_to(ordner)), tags=("fertig",))
-                self.liste.set(nummer, "status", "umbenannt")
-        text = f"{len(meldungen) - fehlgeschlagen} Dateien umbenannt, sie liegen weiter in {ordner}."
+                self.liste.set(nummer, "status", "umbenannt" if alt.parent == neu.parent else "verschoben")
+        verschoben = sum(alt.parent != neu.parent for alt, neu, fehler in meldungen if not fehler)
+        text = f"{len(meldungen) - fehlgeschlagen} Dateien geändert, alle liegen in {ordner}"
+        text += f", davon {verschoben} in den Ordnern nach Videolänge." if verschoben else "."
         if fehlgeschlagen:
-            text += f" {fehlgeschlagen} nicht umbenannt, der Grund steht rot in der Liste."
+            text += f" {fehlgeschlagen} nicht geändert, der Grund steht rot in der Liste."
         self.zeige_auswahl()
         self.meldung.set(text)
         self.knoepfe()
 
     def rueckgaengig(self):
         ordner = self.ordner_pfad()
-        if not messagebox.askyesno("Rückgängig machen", f"Allen umbenannten Dateien in\n{ordner}\n"
-                                   "ihren alten Namen zurückgeben?", parent=self):
+        if not messagebox.askyesno("Rückgängig machen", f"Allen geänderten Dateien in\n{ordner}\n"
+                                   "ihren alten Namen und Platz zurückgeben?", parent=self):
             return
         try:
             meldungen = kern.rueckgaengig(ordner)
@@ -520,8 +604,8 @@ class Fenster(tk.Tk):
         fehler = [(quelle, grund) for quelle, _, grund in meldungen if grund]
         for quelle, grund in fehler:
             self.liste.insert("", "end", text=str(quelle.relative_to(ordner)), tags=("fehler",),
-                              values=("", "", f"nicht zurückbenannt: {grund}"))
-        text = f"{len(meldungen) - len(fehler)} Dateien haben wieder ihren alten Namen."
+                              values=("", "", f"nicht zurückgesetzt: {grund}"))
+        text = f"{len(meldungen) - len(fehler)} Dateien haben wieder ihren alten Namen und Platz."
         if fehler:
             text += f" {len(fehler)} nicht, der Grund steht in der Liste."
         self.meldung.set(text)
